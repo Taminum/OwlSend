@@ -2,7 +2,7 @@ import type {
   ClientToServerMessage,
   ServerToClientMessage,
   CallFailureReason,
-} from '@p2p/shared';
+} from '@owlsend/shared';
 import {SIGNALING_URL} from './session';
 import {api} from './api';
 

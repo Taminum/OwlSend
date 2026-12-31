@@ -1,7 +1,7 @@
 import { LockIcon, InfinityIcon, DeviceIcon } from "../../icons";
 
 // Guest, pre-drop right-column panel. Pure static content — no data fetching —
-// explaining why RivuletSend is trustworthy while the left column waits for a
+// explaining why OwlSend is trustworthy while the left column waits for a
 // file.
 export function TrustPanel() {
   return (

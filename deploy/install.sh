@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# RivuletSend one-command server install (Debian/Ubuntu).
+# OwlSend one-command server install (Debian/Ubuntu).
 #
-#   curl -fsSL https://raw.githubusercontent.com/Taminum/RivuletSend/master/deploy/install.sh \
+#   curl -fsSL https://raw.githubusercontent.com/Taminum/OwlSend/master/deploy/install.sh \
 #     | sudo bash -s -- --domain send.example.com --email you@example.com
 #
 # Installs Docker if missing, fetches the repo, generates secrets, and brings up
@@ -12,9 +12,9 @@
 # API out of its own Postgres volume).
 set -euo pipefail
 
-REPO_URL="${RS_REPO_URL:-https://github.com/Taminum/RivuletSend.git}"
+REPO_URL="${RS_REPO_URL:-https://github.com/Taminum/OwlSend.git}"
 BRANCH="${RS_BRANCH:-master}"
-INSTALL_DIR="${RS_INSTALL_DIR:-/opt/rivuletsend}"
+INSTALL_DIR="${RS_INSTALL_DIR:-/opt/owlsend}"
 DOMAIN="${RS_DOMAIN:-}"
 EMAIL="${ACME_EMAIL:-}"
 TURN_URL="${TURN_URL:-}"
@@ -51,7 +51,7 @@ A TURN relay (coturn) is installed alongside the app by default — without one,
 transfers fail for peers behind symmetric NAT.
 
 Optional:
-  --dir <path>             Install directory (default: /opt/rivuletsend)
+  --dir <path>             Install directory (default: /opt/owlsend)
   --branch <name>          Git branch to deploy (default: master)
   --public-ip <addr>       Public IP for the relay (default: detected)
   --turn-ports <min-max>   Relay UDP port range (default: 49160-49200)
@@ -66,7 +66,7 @@ Optional:
   --http-port <port>       Loopback port for --behind-proxy (default: 8088)
   --proxy-network <name>   Reverse proxy runs in Docker too: join this existing
                            docker network so the proxy reaches the app by
-                           container name (rivuletsend-caddy-1:80). Implies
+                           container name (owlsend-caddy-1:80). Implies
                            --behind-proxy. Find it with `docker network ls`
                            (often npm_default / nginxproxymanager_default).
   -y, --yes                Don't stop for confirmations
@@ -173,7 +173,7 @@ if [ "$BEHIND_PROXY" -eq 1 ]; then
   esac
   if [ -n "$PROXY_NETWORK" ]; then
     COMPOSE="$COMPOSE -f docker-compose.npm-network.yml"
-    serve_label="behind a dockerized proxy — on network '$PROXY_NETWORK' as rivuletsend-caddy-1:80"
+    serve_label="behind a dockerized proxy — on network '$PROXY_NETWORK' as owlsend-caddy-1:80"
   else
     serve_label="behind a reverse proxy — plain HTTP on 127.0.0.1:$HTTP_PORT"
   fi
@@ -181,7 +181,7 @@ else
   serve_label="Caddy on 80/443 with automatic HTTPS"
 fi
 
-bold "RivuletSend installer"
+bold "OwlSend installer"
 info "domain     $DOMAIN"
 info "email      $EMAIL"
 info "directory  $INSTALL_DIR"
@@ -385,7 +385,7 @@ done
 
 echo
 if [ "$ok" -eq 1 ]; then
-  bold "RivuletSend is answering $live_where"
+  bold "OwlSend is answering $live_where"
 else
   warn "the stack is up but $health_url did not answer yet"
   if [ "$BEHIND_PROXY" -eq 0 ]; then
@@ -417,7 +417,7 @@ esac
 
 if [ "$BEHIND_PROXY" -eq 1 ]; then
   if [ -n "$PROXY_NETWORK" ]; then
-    fwd_host="rivuletsend-caddy-1   (container name, on network '$PROXY_NETWORK')"
+    fwd_host="owlsend-caddy-1   (container name, on network '$PROXY_NETWORK')"
     fwd_port=80
   else
     fwd_host="127.0.0.1   (or this server's IP / host.docker.internal)"

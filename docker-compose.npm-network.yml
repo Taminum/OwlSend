@@ -9,7 +9,7 @@
 #   docker compose -f docker-compose.prod.yml -f docker-compose.proxy.yml \
 #                  -f docker-compose.npm-network.yml up -d
 #
-# In the proxy, forward to  rivuletsend-caddy-1 : 80  (scheme http, websockets on).
+# In the proxy, forward to  owlsend-caddy-1 : 80  (scheme http, websockets on).
 services:
   caddy:
     # Keep talking to api/signaling/web on the project's default network, and

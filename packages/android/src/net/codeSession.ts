@@ -1,4 +1,4 @@
-import type {ClientToServerMessage, ServerToClientMessage} from '@p2p/shared';
+import type {ClientToServerMessage, ServerToClientMessage} from '@owlsend/shared';
 import {SIGNALING_URL} from './session';
 
 // Anonymous, code-based signaling: create a room (get a 6-digit code to share) or

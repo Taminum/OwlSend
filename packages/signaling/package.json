@@ -1,5 +1,5 @@
 {
-  "name": "@p2p/signaling",
+  "name": "@owlsend/signaling",
   "version": "0.0.0",
   "private": true,
   "type": "module",
@@ -11,7 +11,7 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "@p2p/shared": "workspace:*",
+    "@owlsend/shared": "workspace:*",
     "dotenv": "^16.4.7",
     "jsonwebtoken": "^9.0.2",
     "ws": "^8.18.0"

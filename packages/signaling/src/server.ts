@@ -1,6 +1,6 @@
 import { WebSocketServer, WebSocket } from "ws";
 import jwt from "jsonwebtoken";
-import type { ClientToServerMessage, ServerToClientMessage } from "@p2p/shared";
+import type { ClientToServerMessage, ServerToClientMessage } from "@owlsend/shared";
 import {
   createRoom,
   joinRoom,

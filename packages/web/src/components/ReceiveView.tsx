@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { isValidRoomCode } from "@p2p/shared";
+import { isValidRoomCode } from "@owlsend/shared";
 import type { CompletedTransfer, Transfer } from "../transfers";
 import { useTransferSession } from "../hooks/useTransferSession";
 import { canSaveFolder } from "../fileTransfer";

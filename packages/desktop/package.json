@@ -1,5 +1,5 @@
 {
-  "name": "@p2p/desktop",
+  "name": "@owlsend/desktop",
   "version": "0.3.0",
   "private": true,
   "description": "OwlSend — peer-to-peer file transfer",
@@ -16,7 +16,7 @@
     "electron-builder": "^25.1.8"
   },
   "build": {
-    "appId": "com.rivuletsend.app",
+    "appId": "com.owlsend.app",
     "productName": "OwlSend",
     "icon": "build/icon.ico",
     "files": ["main.js", "preload.js", "setup.html", "assets/**/*"],

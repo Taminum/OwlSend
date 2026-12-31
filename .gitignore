@@ -9,7 +9,7 @@ build/
 .claude/
 
 # Local planning notes, not part of the project
-p2p-transfer-plan.md
+owlsend-plan.md
 
 # electron-builder output
 packages/desktop/release/

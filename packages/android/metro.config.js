@@ -1,7 +1,7 @@
 const path = require('path');
 const {getDefaultConfig, mergeConfig} = require('@react-native/metro-config');
 
-// Monorepo setup: watch the repo root so Metro sees @p2p/shared's TS source, and
+// Monorepo setup: watch the repo root so Metro sees @owlsend/shared's TS source, and
 // let it resolve modules from both this package and the hoisted root store.
 const projectRoot = __dirname;
 const workspaceRoot = path.resolve(projectRoot, '..', '..');
@@ -16,7 +16,7 @@ const config = {
     ],
     // pnpm symlinks packages; Metro must follow them to the real files.
     unstable_enableSymlinks: true,
-    // @p2p/shared is TS authored in ESM style ("./roomCode.js" importing
+    // @owlsend/shared is TS authored in ESM style ("./roomCode.js" importing
     // roomCode.ts). TS/Vite/node map .js->.ts, but Metro doesn't — so on a failed
     // relative .js import, retry without the extension to hit the .ts source.
     resolveRequest: (context, moduleName, platform) => {

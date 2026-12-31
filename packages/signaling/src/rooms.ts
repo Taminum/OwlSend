@@ -1,5 +1,5 @@
 import type { WebSocket } from "ws";
-import { generateRoomCode, isValidRoomCode } from "@p2p/shared";
+import { generateRoomCode, isValidRoomCode } from "@owlsend/shared";
 
 const IDLE_TIMEOUT_MS = 10 * 60_000;
 

@@ -1,15 +1,15 @@
 # Signaling server image.
 # The build context MUST be the repo root (it needs the pnpm workspace):
-#   docker build -f packages/signaling/Dockerfile -t p2p-signaling .
-#   docker run -p 8080:8080 p2p-signaling
+#   docker build -f packages/signaling/Dockerfile -t owlsend-signaling .
+#   docker run -p 8080:8080 owlsend-signaling
 
-# ---- builder: install workspace, bundle server (inlines @p2p/shared) ----
+# ---- builder: install workspace, bundle server (inlines @owlsend/shared) ----
 FROM node:20-alpine AS builder
 RUN corepack enable
 WORKDIR /repo
 COPY . .
 RUN pnpm install --frozen-lockfile
-RUN pnpm --filter @p2p/signaling build
+RUN pnpm --filter @owlsend/signaling build
 
 # ---- runner: minimal image, only the bundle + `ws` at runtime ----
 FROM node:20-alpine AS runner

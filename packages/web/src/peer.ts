@@ -3,8 +3,8 @@ import type {
   ServerToClientMessage,
   CallFailureReason,
   DataChannelMessage,
-} from "@p2p/shared";
-import { randomSalt, randomNonce, deriveKey, encryptName, toBase64 } from "@p2p/shared";
+} from "@owlsend/shared";
+import { randomSalt, randomNonce, deriveKey, encryptName, toBase64 } from "@owlsend/shared";
 import {
   FileReceiver,
   sendFolder as sendFolderOverChannel,

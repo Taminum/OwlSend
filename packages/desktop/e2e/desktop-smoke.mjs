@@ -16,30 +16,30 @@ async function main() {
     if (!ok) failures++;
   };
 
-  // RIVULET_URL overrides the server picker, so the shell loads the dev web app
+  // OWLSEND_URL overrides the server picker, so the shell loads the dev web app
   // directly instead of showing the setup screen.
   const app = await electron.launch({
     args: [join(desktopDir, "main.js")],
-    env: { ...process.env, RIVULET_URL: "http://localhost:5173" },
+    env: { ...process.env, OWLSEND_URL: "http://localhost:5173" },
   });
-  const destRoot = mkdtempSync(join(tmpdir(), "rivulet-native-"));
+  const destRoot = mkdtempSync(join(tmpdir(), "owlsend-native-"));
   try {
     const win = await app.firstWindow();
     await win.waitForLoadState("domcontentloaded");
     await win.locator(".brand-name").waitFor({ timeout: 20000 });
 
     const brand = await win.locator(".brand-name").textContent();
-    check("Electron loaded the web app", brand === "RivuletSend", `brand="${brand}"`);
+    check("Electron loaded the web app", brand === "OwlSend", `brand="${brand}"`);
 
-    const isDesktop = await win.evaluate(() => Boolean(window.rivulet && window.rivulet.isDesktop));
-    check("native API exposed to renderer (window.rivulet)", isDesktop);
+    const isDesktop = await win.evaluate(() => Boolean(window.owlsend && window.owlsend.isDesktop));
+    check("native API exposed to renderer (window.owlsend)", isDesktop);
 
     // Native folder write: renderer -> IPC -> fs, with a nested relativePath and
     // subdirectory creation. destRoot is supplied directly (no dialog needed).
     const bytes = Array.from(new TextEncoder().encode("hello native folder"));
     await win.evaluate(
       async ({ destRoot, bytes }) => {
-        await window.rivulet.writeFolderFile({ destRoot, relativePath: "myfolder/sub/deep.txt", bytes });
+        await window.owlsend.writeFolderFile({ destRoot, relativePath: "myfolder/sub/deep.txt", bytes });
       },
       { destRoot, bytes },
     );

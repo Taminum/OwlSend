@@ -94,7 +94,7 @@ export function MyDevicesSend({
   }
 
   async function pickFolderFor(deviceId: string) {
-    const native = typeof window !== "undefined" ? window.rivulet : undefined;
+    const native = typeof window !== "undefined" ? window.owlsend : undefined;
     if (native?.isDesktop && native.pickFolder) {
       const sel = await native.pickFolder();
       if (sel?.entries?.length) sendFolderToDevice(deviceId, sel.folderName, sel.entries);

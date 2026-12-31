@@ -9,7 +9,7 @@ import {
   deriveKey,
   decryptName,
   fromBase64,
-} from "@p2p/shared";
+} from "@owlsend/shared";
 import { zip } from "fflate";
 import { OpfsWriter, isOpfsSupported, NotEnoughSpaceError } from "./opfs/opfsWriter";
 
@@ -101,7 +101,7 @@ export interface AutoSaveConfig {
   enabled: boolean;
   dir: string;
 }
-interface RivuletNative {
+interface OwlSendNative {
   isDesktop: boolean;
   pickSaveDir: () => Promise<string | null>;
   writeFolderFile: (arg: { destRoot: string; relativePath: string; bytes: Uint8Array }) => Promise<boolean>;
@@ -127,11 +127,11 @@ interface RivuletNative {
 }
 declare global {
   interface Window {
-    rivulet?: RivuletNative;
+    owlsend?: OwlSendNative;
   }
 }
 
-const isDesktop = typeof window !== "undefined" && Boolean(window.rivulet?.isDesktop);
+const isDesktop = typeof window !== "undefined" && Boolean(window.owlsend?.isDesktop);
 
 // Can we write a real folder tree to disk? Native (Electron) or Chromium's FSA.
 export const canSaveFolder =
@@ -654,12 +654,12 @@ export class FileReceiver {
 // native path when available (no browser limits), else Chromium's FSA. Requires
 // a user gesture (call from a click handler).
 export async function saveFolderToDisk(folder: IncomingFolder): Promise<void> {
-  if (window.rivulet?.isDesktop) {
-    const destRoot = await window.rivulet.pickSaveDir();
+  if (window.owlsend?.isDesktop) {
+    const destRoot = await window.owlsend.pickSaveDir();
     if (!destRoot) return;
     for (const f of folder.files) {
       const bytes = new Uint8Array(await f.blob.arrayBuffer());
-      await window.rivulet.writeFolderFile({ destRoot, relativePath: f.relativePath, bytes });
+      await window.owlsend.writeFolderFile({ destRoot, relativePath: f.relativePath, bytes });
     }
     return;
   }

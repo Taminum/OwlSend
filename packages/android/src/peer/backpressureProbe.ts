@@ -1,5 +1,5 @@
-import type {ClientToServerMessage, ServerToClientMessage} from '@p2p/shared';
-import {CHUNK_SIZE} from '@p2p/shared';
+import type {ClientToServerMessage, ServerToClientMessage} from '@owlsend/shared';
+import {CHUNK_SIZE} from '@owlsend/shared';
 import {
   RTCPeerConnection,
   RTCIceCandidate,

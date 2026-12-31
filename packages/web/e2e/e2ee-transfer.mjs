@@ -13,7 +13,7 @@ import { tmpdir } from "node:os";
 import { createHash, randomBytes } from "node:crypto";
 
 const WEB = process.env.WEB || "http://localhost:5173";
-const dir = mkdtempSync(join(tmpdir(), "rivulet-e2ee-"));
+const dir = mkdtempSync(join(tmpdir(), "owlsend-e2ee-"));
 const bytes = randomBytes(3 * 1024 * 1024);
 const filePath = join(dir, "secret.bin");
 writeFileSync(filePath, bytes);

@@ -3,7 +3,7 @@
 // device rejects its very next request (not just at token expiry).
 //
 // Run against a dev API with a short pairing TTL, e.g.:
-//   PORT=8082 PAIRING_TTL_MS=2000 pnpm --filter @p2p/api dev
+//   PORT=8082 PAIRING_TTL_MS=2000 pnpm --filter @owlsend/api dev
 //   PAIR_API=http://localhost:8082 node e2e/pairing.mjs
 const API = process.env.PAIR_API || "http://localhost:8082";
 

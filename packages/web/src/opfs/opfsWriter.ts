@@ -5,7 +5,7 @@
 // The finished file is disk-backed: getFile() returns a File that streams from
 // OPFS, so building a download from it is not a large in-memory allocation —
 // that growing in-memory array was the OOM this whole path exists to avoid.
-import { CHUNK_SIZE } from "@p2p/shared";
+import { CHUNK_SIZE } from "@owlsend/shared";
 import type { ToOpfsWorker, FromOpfsWorker } from "./opfsMessages";
 import { markInProgress, markCompleted, markAborted, removeRecord, touch } from "./transferStore";
 

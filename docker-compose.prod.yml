@@ -12,13 +12,13 @@ services:
     image: postgres:16-alpine
     restart: unless-stopped
     environment:
-      POSTGRES_USER: rivulet
+      POSTGRES_USER: owlsend
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
-      POSTGRES_DB: rivulet
+      POSTGRES_DB: owlsend
     volumes:
       - pgdata:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U rivulet"]
+      test: ["CMD-SHELL", "pg_isready -U owlsend"]
       interval: 5s
       timeout: 5s
       retries: 10
@@ -26,14 +26,14 @@ services:
   api:
     # Prebuilt in CI and pulled — no compiling on the server. Override the tag
     # with RS_IMAGE_TAG in .env to pin a specific release instead of latest.
-    image: ghcr.io/taminum/rivuletsend-backend:${RS_IMAGE_TAG:-latest}
+    image: ghcr.io/taminum/owlsend-backend:${RS_IMAGE_TAG:-latest}
     restart: unless-stopped
     # Apply migrations, then start.
-    command: sh -c "pnpm --filter @p2p/api exec prisma migrate deploy && node packages/api/dist/server.js"
+    command: sh -c "pnpm --filter @owlsend/api exec prisma migrate deploy && node packages/api/dist/server.js"
     environment:
       NODE_ENV: production
       PORT: 8081
-      DATABASE_URL: postgresql://rivulet:${POSTGRES_PASSWORD}@postgres:5432/rivulet?schema=public
+      DATABASE_URL: postgresql://owlsend:${POSTGRES_PASSWORD}@postgres:5432/owlsend?schema=public
       JWT_SECRET: ${JWT_SECRET:?JWT_SECRET is required}
       INTERNAL_API_SECRET: ${INTERNAL_SECRET:?INTERNAL_SECRET is required}
       WEB_ORIGIN: https://${RS_DOMAIN:?RS_DOMAIN is required}
@@ -49,7 +49,7 @@ services:
 
   signaling:
     # Same backend image as the API, different command.
-    image: ghcr.io/taminum/rivuletsend-backend:${RS_IMAGE_TAG:-latest}
+    image: ghcr.io/taminum/owlsend-backend:${RS_IMAGE_TAG:-latest}
     restart: unless-stopped
     command: node packages/signaling/dist/server.js
     environment:
@@ -67,7 +67,7 @@ services:
     # same domain), so one image works for every deployment — nothing is baked
     # in at build time. An external static TURN relay is still configured via the
     # API's /turn-credentials, not the bundle.
-    image: ghcr.io/taminum/rivuletsend-web:${RS_IMAGE_TAG:-latest}
+    image: ghcr.io/taminum/owlsend-web:${RS_IMAGE_TAG:-latest}
     restart: unless-stopped
     depends_on:
       - api

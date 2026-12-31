@@ -155,7 +155,7 @@
       // Prefill with the current server, if one is already saved.
       (async () => {
         try {
-          const current = await window.rivulet.server.get();
+          const current = await window.owlsend.server.get();
           if (current) input.value = current;
         } catch {}
         input.focus();
@@ -173,14 +173,14 @@
         setStatus("Checking…", "info");
         let result;
         try {
-          result = await window.rivulet.server.test(value);
+          result = await window.owlsend.server.test(value);
         } catch {
           result = { ok: false, error: "Something went wrong checking that address." };
         }
         if (result && result.ok) {
           setStatus("Connected. Loading…", "info");
           // Navigates the window away from this page.
-          await window.rivulet.server.set(result.url || value);
+          await window.owlsend.server.set(result.url || value);
           return;
         }
         connectBtn.disabled = false;
@@ -196,7 +196,7 @@
       });
       anywayBtn.addEventListener("click", async () => {
         const value = input.value.trim();
-        if (value) await window.rivulet.server.set(value);
+        if (value) await window.owlsend.server.set(value);
       });
     </script>
   </body>

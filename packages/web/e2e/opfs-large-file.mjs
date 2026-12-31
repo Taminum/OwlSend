@@ -20,7 +20,7 @@ import { createHash, randomBytes } from "node:crypto";
 const WEB = process.env.WEB || "http://localhost:5173";
 const SIZE = 16 * 1024 * 1024; // 256 chunks — meaningfully multi-chunk, still fast
 
-const dir = mkdtempSync(join(tmpdir(), "rivulet-opfs-"));
+const dir = mkdtempSync(join(tmpdir(), "owlsend-opfs-"));
 const filePath = join(dir, "big.bin");
 const bytes = randomBytes(SIZE);
 writeFileSync(filePath, bytes);
@@ -92,7 +92,7 @@ async function main() {
       await write("live-fresh", "y");
       const putRecord = (rec) =>
         new Promise((res, rej) => {
-          const req = indexedDB.open("rivulet-transfers", 1);
+          const req = indexedDB.open("owlsend-transfers", 1);
           req.onupgradeneeded = () => {
             if (!req.result.objectStoreNames.contains("transfers"))
               req.result.createObjectStore("transfers", { keyPath: "id" });

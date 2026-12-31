@@ -64,7 +64,7 @@ export function ContactSendList({
   }
 
   async function pickFolderFor(userId: string) {
-    const native = typeof window !== "undefined" ? window.rivulet : undefined;
+    const native = typeof window !== "undefined" ? window.owlsend : undefined;
     if (native?.isDesktop && native.pickFolder) {
       const sel = await native.pickFolder();
       if (sel?.entries?.length) sendFolderToContact(userId, sel.folderName, sel.entries);

@@ -1,8 +1,8 @@
 {
-  "name": "@p2p/android",
+  "name": "@owlsend/android",
   "version": "0.1.0",
   "private": true,
-  "description": "RivuletSend — Android app (React Native)",
+  "description": "OwlSend — Android app (React Native)",
   "scripts": {
     "start": "react-native start",
     "android": "react-native run-android",
@@ -10,7 +10,7 @@
   },
   "dependencies": {
     "@notifee/react-native": "^9.1.8",
-    "@p2p/shared": "workspace:*",
+    "@owlsend/shared": "workspace:*",
     "@react-native-async-storage/async-storage": "^1.24.0",
     "react": "18.3.1",
     "react-native": "0.75.4",

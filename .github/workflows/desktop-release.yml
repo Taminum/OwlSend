@@ -30,10 +30,10 @@ jobs:
       - run: pnpm install --frozen-lockfile
 
       # Uses the committed build/icon.ico, so no Playwright/Chromium is needed in
-      # CI. Regenerate icons locally with `pnpm --filter @p2p/desktop icons` if
+      # CI. Regenerate icons locally with `pnpm --filter @owlsend/desktop icons` if
       # the logo ever changes.
       - name: Build installer + portable
-        run: pnpm --filter @p2p/desktop dist
+        run: pnpm --filter @owlsend/desktop dist
 
       - name: Attach artifacts to the release
         uses: softprops/action-gh-release@v2

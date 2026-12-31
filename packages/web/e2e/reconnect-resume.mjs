@@ -19,7 +19,7 @@ import { createHash, randomBytes } from "node:crypto";
 const WEB = process.env.WEB || "http://localhost:5173";
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-const dir = mkdtempSync(join(tmpdir(), "rivulet-resume-"));
+const dir = mkdtempSync(join(tmpdir(), "owlsend-resume-"));
 
 function makeFixture(name, size) {
   const bytes = randomBytes(size);

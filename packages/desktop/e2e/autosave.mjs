@@ -21,29 +21,29 @@ async function main() {
     if (!ok) failures++;
   };
 
-  const userData = mkdtempSync(join(tmpdir(), "rivulet-ud-"));
-  const saveDir = mkdtempSync(join(tmpdir(), "rivulet-save-"));
-  const saveDir2 = mkdtempSync(join(tmpdir(), "rivulet-save2-"));
+  const userData = mkdtempSync(join(tmpdir(), "owlsend-ud-"));
+  const saveDir = mkdtempSync(join(tmpdir(), "owlsend-save-"));
+  const saveDir2 = mkdtempSync(join(tmpdir(), "owlsend-save2-"));
   // Isolate the config file so we don't touch the real user's autosave.json.
   const app = await electron.launch({
     args: [join(desktopDir, "main.js"), `--user-data-dir=${userData}`],
-    env: { ...process.env, RIVULET_URL: "http://localhost:5173" },
+    env: { ...process.env, OWLSEND_URL: "http://localhost:5173" },
   });
 
-  const save = (win, arg) => win.evaluate((a) => window.rivulet.autoSaveFile(a), arg);
+  const save = (win, arg) => win.evaluate((a) => window.owlsend.autoSaveFile(a), arg);
 
   try {
     const win = await app.firstWindow();
     await win.waitForLoadState("domcontentloaded");
 
     // Default is OFF, so a contact file must NOT be saved yet.
-    const initial = await win.evaluate(() => window.rivulet.autoSaveGet());
+    const initial = await win.evaluate(() => window.owlsend.autoSaveGet());
     check("auto-save defaults to off", initial.enabled === false, JSON.stringify(initial));
     const r0 = await save(win, { name: "before.txt", bytes: bytesOf("x"), fromContact: true });
     check("nothing saved while off", r0.saved === false);
 
     // Turn it on and point it at our temp folder.
-    await win.evaluate((dir) => window.rivulet.autoSaveSet({ enabled: true, dir }), saveDir);
+    await win.evaluate((dir) => window.owlsend.autoSaveSet({ enabled: true, dir }), saveDir);
 
     // Contact transfer -> written, no dialog.
     const r1 = await save(win, { name: "hi.txt", bytes: bytesOf("first"), fromContact: true });
@@ -62,14 +62,14 @@ async function main() {
       { relativePath: "MyFolder/sub/b.txt", bytes: bytesOf("B") },
     ];
     const rf = await win.evaluate(
-      (ff) => window.rivulet.autoSaveFolder({ folderName: "MyFolder", files: ff, fromContact: true }),
+      (ff) => window.owlsend.autoSaveFolder({ folderName: "MyFolder", files: ff, fromContact: true }),
       folderFiles,
     );
     check("folder auto-saved", rf.saved === true && existsSync(rf.path), JSON.stringify(rf));
     check("nested folder file written", rf.path && existsSync(join(rf.path, "sub", "b.txt")));
     check("folder file content correct", rf.path && readFileSync(join(rf.path, "a.txt"), "utf8") === "A");
     const rfCode = await win.evaluate(
-      (ff) => window.rivulet.autoSaveFolder({ folderName: "MyFolder", files: ff, fromContact: false }),
+      (ff) => window.owlsend.autoSaveFolder({ folderName: "MyFolder", files: ff, fromContact: false }),
       folderFiles,
     );
     check("one-time-code folder NOT auto-saved", rfCode.saved === false);
@@ -80,12 +80,12 @@ async function main() {
     check("code file absent from folder", !existsSync(join(saveDir, "code.txt")));
 
     // Change the folder mid-session -> next file uses it, no restart.
-    await win.evaluate((dir) => window.rivulet.autoSaveSet({ dir }), saveDir2);
+    await win.evaluate((dir) => window.owlsend.autoSaveSet({ dir }), saveDir2);
     const r4 = await save(win, { name: "moved.txt", bytes: bytesOf("m"), fromContact: true });
     check("new folder used mid-session (no restart)", r4.path && r4.path.startsWith(saveDir2), r4.path);
 
     // Toggle off -> stops saving.
-    await win.evaluate(() => window.rivulet.autoSaveSet({ enabled: false }));
+    await win.evaluate(() => window.owlsend.autoSaveSet({ enabled: false }));
     const r5 = await save(win, { name: "after.txt", bytes: bytesOf("a"), fromContact: true });
     check("toggling off stops auto-save", r5.saved === false);
   } finally {

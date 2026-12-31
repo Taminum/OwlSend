@@ -3,7 +3,7 @@ import { DownloadIcon } from "../icons";
 // "latest/download/<fixed-name>" always resolves to the newest release's asset,
 // so these links never need bumping when a new version ships (the artifact names
 // are pinned in packages/desktop/package.json).
-const RELEASES = "https://github.com/Taminum/RivuletSend/releases";
+const RELEASES = "https://github.com/Taminum/OwlSend/releases";
 const INSTALLER = `${RELEASES}/latest/download/OwlSend-Setup.exe`;
 const PORTABLE = `${RELEASES}/latest/download/OwlSend-Portable.exe`;
 
@@ -11,7 +11,7 @@ const PORTABLE = `${RELEASES}/latest/download/OwlSend-Portable.exe`;
 // already running inside the desktop shell — no point offering a download to
 // someone who's using it.
 export function DesktopAppCard() {
-  const isDesktop = typeof window !== "undefined" && Boolean(window.rivulet?.isDesktop);
+  const isDesktop = typeof window !== "undefined" && Boolean(window.owlsend?.isDesktop);
   if (isDesktop) return null;
 
   return (

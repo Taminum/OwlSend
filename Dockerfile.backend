@@ -16,11 +16,11 @@ COPY . .
 
 # Only the backend packages + their deps — not the whole workspace (which now
 # includes the React Native app, whose deps have no business in a server image).
-RUN pnpm install --frozen-lockfile --filter "@p2p/api..." --filter "@p2p/signaling..."
+RUN pnpm install --frozen-lockfile --filter "@owlsend/api..." --filter "@owlsend/signaling..."
 # Generate needs DATABASE_URL to exist (not to connect) — a placeholder is fine.
 RUN DATABASE_URL="postgresql://placeholder:placeholder@localhost:5432/placeholder" \
-    pnpm --filter @p2p/api exec prisma generate
-RUN pnpm --filter @p2p/api build && pnpm --filter @p2p/signaling build
+    pnpm --filter @owlsend/api exec prisma generate
+RUN pnpm --filter @owlsend/api build && pnpm --filter @owlsend/signaling build
 
 # Overridden per service in docker-compose.
 CMD ["node", "packages/api/dist/server.js"]
