@@ -3,13 +3,14 @@ import { z } from "zod";
 import { Prisma } from "@prisma/client";
 import { prisma } from "../db";
 import { parseBody } from "../http";
-import { hashPassword, verifyPassword } from "../auth/password";
+import { hashPassword, verifyPassword, verifyPasswordOrDummy } from "../auth/password";
 import {
   issueSession,
   clearSession,
   requireAuth,
   serializeUser,
 } from "../auth/session";
+import { rateLimited, resetRateLimit } from "../rateLimit";
 
 const signupSchema = z.object({
   displayName: z.string().trim().min(1).max(80),
@@ -39,6 +40,13 @@ function isUniqueViolation(err: unknown): boolean {
 export async function registerAuthRoutes(app: FastifyInstance): Promise<void> {
   // --- Email + password signup ---
   app.post("/auth/signup", async (request, reply) => {
+    if (
+      rateLimited(reply, [
+        { key: `signup:ip:${request.ip}`, limit: 20, windowMs: 60 * 60_000 },
+      ])
+    ) {
+      return;
+    }
     const body = parseBody(signupSchema, request, reply);
     if (!body) return;
 
@@ -59,15 +67,30 @@ export async function registerAuthRoutes(app: FastifyInstance): Promise<void> {
 
   // --- Email + password login ---
   app.post("/auth/login", async (request, reply) => {
+    if (
+      rateLimited(reply, [
+        { key: `login:ip:${request.ip}`, limit: 60, windowMs: 5 * 60_000 },
+      ])
+    ) {
+      return;
+    }
     const body = parseBody(loginSchema, request, reply);
     if (!body) return;
 
+    const emailKey = `login:email:${body.email.toLowerCase()}`;
+    if (rateLimited(reply, [{ key: emailKey, limit: 10, windowMs: 5 * 60_000 }])) {
+      return;
+    }
+
     const user = await prisma.user.findUnique({ where: { email: body.email } });
-    // Same response whether the email is unknown or the password is wrong, so
-    // the endpoint doesn't reveal which emails have accounts.
-    if (!user || !user.passwordHash || !(await verifyPassword(body.password, user.passwordHash))) {
+    // Always run bcrypt (against a dummy hash when the account/password doesn't
+    // exist) so response timing doesn't reveal registered emails. Same response
+    // whether the email is unknown or the password is wrong.
+    const passwordOk = await verifyPasswordOrDummy(body.password, user?.passwordHash);
+    if (!user || !user.passwordHash || !passwordOk) {
       return reply.code(401).send({ error: "invalid_credentials" });
     }
+    resetRateLimit(emailKey);
     await issueSession(reply, user.id);
     return reply.send({ user: serializeUser(user) });
   });
@@ -90,6 +113,14 @@ export async function registerAuthRoutes(app: FastifyInstance): Promise<void> {
 
   // --- Change password ---
   app.post("/auth/password", { preHandler: requireAuth }, async (request, reply) => {
+    if (
+      rateLimited(reply, [
+        { key: `password:ip:${request.ip}`, limit: 30, windowMs: 15 * 60_000 },
+        { key: `password:user:${request.user.sub}`, limit: 10, windowMs: 15 * 60_000 },
+      ])
+    ) {
+      return;
+    }
     const body = parseBody(changePasswordSchema, request, reply);
     if (!body) return;
     const user = await prisma.user.findUnique({ where: { id: request.user.sub } });
@@ -137,6 +168,14 @@ export async function registerAuthRoutes(app: FastifyInstance): Promise<void> {
   // --- Link email+password to an account that has none (e.g. a legacy
   // passwordless account) ---
   app.post("/auth/link/password", { preHandler: requireAuth }, async (request, reply) => {
+    if (
+      rateLimited(reply, [
+        { key: `password:ip:${request.ip}`, limit: 30, windowMs: 15 * 60_000 },
+        { key: `password:user:${request.user.sub}`, limit: 10, windowMs: 15 * 60_000 },
+      ])
+    ) {
+      return;
+    }
     const body = parseBody(linkPasswordSchema, request, reply);
     if (!body) return;
 

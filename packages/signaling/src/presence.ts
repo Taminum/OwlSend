@@ -30,6 +30,10 @@ export function registerPresence(
   socket: WebSocket,
   deviceId?: string,
 ): { wasOffline: boolean } {
+  // Defensive: never leave a socket registered under a previous identity/user
+  // (a repeated auth would otherwise keep a ghost online entry behind).
+  if (metaBySocket.has(socket)) unregisterPresence(socket);
+
   const existing = socketsByUser.get(userId);
   const wasOffline = !existing || existing.size === 0;
 
@@ -74,6 +78,22 @@ export function unregisterPresence(socket: WebSocket): {
     socketByDevice.delete(meta.deviceId);
   }
   return { userId: meta.userId, deviceId: meta.deviceId, nowOffline };
+}
+
+export interface PresenceSession {
+  socket: WebSocket;
+  userId: string;
+  deviceId?: string;
+}
+
+// Snapshot of every authenticated socket, used to re-check sessions and expire
+// presence entries whose TTL has elapsed.
+export function listPresenceSessions(): PresenceSession[] {
+  const sessions: PresenceSession[] = [];
+  for (const [socket, meta] of metaBySocket) {
+    sessions.push({ socket, userId: meta.userId, deviceId: meta.deviceId });
+  }
+  return sessions;
 }
 
 export function isUserOnline(userId: string): boolean {

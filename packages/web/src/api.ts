@@ -118,12 +118,15 @@ export const api = {
 
   // device pairing — requesting side (fresh device)
   pairingRequest: (b: { platform?: string; label?: string }) =>
-    req<{ code: string; expiresAt: string }>("/pairing/request", {
+    req<{ code: string; expiresAt: string; claimSecret: string }>("/pairing/request", {
       method: "POST",
       body: JSON.stringify(b),
     }),
-  pairingStatus: (code: string) =>
-    req<{ status: "pending" | "approved" | "expired"; user?: ApiUser }>(`/pairing/${code}/status`),
+  pairingStatus: (code: string, claimSecret: string) =>
+    req<{ status: "pending" | "approved" | "expired"; user?: ApiUser }>(
+      `/pairing/${code}/status`,
+      { headers: { "x-pairing-secret": claimSecret } },
+    ),
 
   // device pairing — approving side (already signed in)
   pairingInfo: (code: string) =>

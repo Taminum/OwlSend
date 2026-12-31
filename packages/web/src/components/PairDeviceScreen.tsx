@@ -53,16 +53,19 @@ export function PairDeviceScreen({ onCancel }: { onCancel?: () => void }) {
   const { setUser } = useAuth();
   const [phase, setPhase] = useState<Phase>("loading");
   const [code, setCode] = useState<string | null>(null);
+  const [claimSecret, setClaimSecret] = useState<string | null>(null);
   const codeRef = useRef<string | null>(null);
   codeRef.current = code;
 
   const generate = useCallback(async () => {
     setPhase("loading");
     setCode(null);
+    setClaimSecret(null);
     try {
       const label = await detectDeviceName();
-      const { code } = await api.pairingRequest({ platform: detectPlatform(), label });
-      setCode(code);
+      const res = await api.pairingRequest({ platform: detectPlatform(), label });
+      setCode(res.code);
+      setClaimSecret(res.claimSecret);
       setPhase("pending");
     } catch {
       setPhase("error");
@@ -75,11 +78,11 @@ export function PairDeviceScreen({ onCancel }: { onCancel?: () => void }) {
 
   // Poll for approval while a code is live.
   useEffect(() => {
-    if (phase !== "pending" || !code) return;
+    if (phase !== "pending" || !code || !claimSecret) return;
     let stopped = false;
     const id = setInterval(async () => {
       try {
-        const res = await api.pairingStatus(code);
+        const res = await api.pairingStatus(code, claimSecret);
         if (stopped) return;
         if (res.status === "approved" && res.user) {
           clearInterval(id);
@@ -96,7 +99,7 @@ export function PairDeviceScreen({ onCancel }: { onCancel?: () => void }) {
       stopped = true;
       clearInterval(id);
     };
-  }, [phase, code, setUser]);
+  }, [phase, code, claimSecret, setUser]);
 
   return (
     <div className="card">

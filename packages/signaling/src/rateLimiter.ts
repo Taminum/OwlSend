@@ -1,31 +1,38 @@
-// Fixed-window per-IP limiter for room creation. In-memory is fine for a
-// single-process MVP; move to Redis if signaling is ever scaled horizontally.
+// In-memory fixed-window limiter shared by all signaling actions. In-memory is
+// fine for a single-process MVP; move to Redis if signaling is ever scaled.
+interface Window {
+  count: number;
+  resetAt: number;
+}
+
+const windows = new Map<string, Window>();
+
+export function allow(key: string, limit: number, windowMs: number, now: number = Date.now()): boolean {
+  const entry = windows.get(key);
+  if (!entry || now >= entry.resetAt) {
+    windows.set(key, { count: 1, resetAt: now + windowMs });
+    return true;
+  }
+  if (entry.count >= limit) return false;
+  entry.count += 1;
+  return true;
+}
+
 const WINDOW_MS = 60_000;
 const MAX_CREATES_PER_WINDOW = 10;
 
-const windows = new Map<string, { count: number; windowStart: number }>();
-
 export function allowRoomCreate(ip: string): boolean {
-  const now = Date.now();
-  const entry = windows.get(ip);
+  return allow(`create:ip:${ip}`, MAX_CREATES_PER_WINDOW, WINDOW_MS);
+}
 
-  if (!entry || now - entry.windowStart >= WINDOW_MS) {
-    windows.set(ip, { count: 1, windowStart: now });
-    return true;
-  }
-
-  if (entry.count >= MAX_CREATES_PER_WINDOW) {
-    return false;
-  }
-
-  entry.count += 1;
-  return true;
+export function resetRateLimits(): void {
+  windows.clear();
 }
 
 // Periodically drop stale entries so the map doesn't grow unbounded.
 setInterval(() => {
   const now = Date.now();
-  for (const [ip, entry] of windows) {
-    if (now - entry.windowStart >= WINDOW_MS) windows.delete(ip);
+  for (const [key, entry] of windows) {
+    if (now >= entry.resetAt) windows.delete(key);
   }
 }, WINDOW_MS).unref();

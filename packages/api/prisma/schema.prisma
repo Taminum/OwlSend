@@ -70,10 +70,14 @@ model PairingRequest {
   // Set once approved: the device row created for the requester, so the polling
   // requester can be handed a session for it exactly once.
   approvedDeviceId  String?       @map("approved_device_id")
+  // SHA-256 hash of the secret handed only to the requesting device at
+  // /pairing/request; polling/claiming requires presenting the secret.
+  claimSecretHash   String?       @map("claim_secret_hash")
   claimedAt         DateTime?     @map("claimed_at")
   createdAt         DateTime      @default(now()) @map("created_at")
   expiresAt         DateTime      @map("expires_at")
 
+  @@index([expiresAt])
   @@map("pairing_requests")
 }
 

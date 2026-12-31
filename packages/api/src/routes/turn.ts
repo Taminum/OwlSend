@@ -1,6 +1,8 @@
 import crypto from "node:crypto";
-import type { FastifyInstance } from "fastify";
+import type { FastifyInstance, FastifyRequest } from "fastify";
 import { env } from "../env";
+import { prisma } from "../db";
+import { rateLimited } from "../rateLimit";
 
 // ICE configuration is served at runtime rather than baked into the web bundle,
 // because the TURN relay needs a *credential*. A static username/password
@@ -12,29 +14,10 @@ import { env } from "../env";
 // expiry timestamp and the password is an HMAC of that username under a secret
 // only coturn and this API know. Leaked credentials stop working on their own.
 
-const TURN_LIMIT = 30; // requests
-const TURN_WINDOW_MS = 60_000; // per IP per minute
-
-const hits = new Map<string, { count: number; resetAt: number }>();
-
-function rateLimited(ip: string): boolean {
-  const now = Date.now();
-  const entry = hits.get(ip);
-  if (!entry || now > entry.resetAt) {
-    hits.set(ip, { count: 1, resetAt: now + TURN_WINDOW_MS });
-    return false;
-  }
-  entry.count += 1;
-  return entry.count > TURN_LIMIT;
-}
-
-// Expired buckets would otherwise accumulate one entry per IP forever.
-setInterval(() => {
-  const now = Date.now();
-  for (const [ip, entry] of hits) {
-    if (now > entry.resetAt) hits.delete(ip);
-  }
-}, TURN_WINDOW_MS).unref();
+const WINDOW_MS = 60_000;
+const ANON_LIMIT_PER_IP = 30;
+const IP_LIMIT = 120;
+const USER_LIMIT = 60;
 
 export interface IceServerConfig {
   urls: string | string[];
@@ -54,13 +37,41 @@ export function mintTurnCredential(secret: string, ttlSeconds: number): {
   return { username, credential };
 }
 
-export async function registerTurnRoutes(app: FastifyInstance): Promise<void> {
-  // Deliberately unauthenticated: code-based transfers have no account, and
-  // they need the relay just as much as signed-in users do.
-  app.get("/turn-credentials", async (request, reply) => {
-    if (rateLimited(request.ip)) {
-      return reply.code(429).send({ error: "rate_limited" });
+// The endpoint is deliberately unauthenticated (code-based transfers have no
+// account), but when a valid session is present we can rate-limit it per
+// account instead of only by IP.
+async function optionalSessionUserId(request: FastifyRequest): Promise<string | undefined> {
+  try {
+    await request.jwtVerify();
+    const { sub, did } = request.user;
+    if (typeof sub !== "string" || sub.length === 0) return undefined;
+    if (did) {
+      const device = await prisma.device.findUnique({
+        where: { id: did },
+        select: { userId: true, revokedAt: true },
+      });
+      if (!device || device.revokedAt || device.userId !== sub) return undefined;
     }
+    return sub;
+  } catch {
+    return undefined;
+  }
+}
+
+export async function registerTurnRoutes(app: FastifyInstance): Promise<void> {
+  app.get("/turn-credentials", async (request, reply) => {
+    const userId = await optionalSessionUserId(request);
+    const checks = [{ key: `turn:ip:${request.ip}`, limit: IP_LIMIT, windowMs: WINDOW_MS }];
+    if (userId) {
+      checks.push({ key: `turn:user:${userId}`, limit: USER_LIMIT, windowMs: WINDOW_MS });
+    } else {
+      checks.push({
+        key: `turn:anon:${request.ip}`,
+        limit: ANON_LIMIT_PER_IP,
+        windowMs: WINDOW_MS,
+      });
+    }
+    if (rateLimited(reply, checks)) return;
 
     const iceServers: IceServerConfig[] = [{ urls: env.STUN_URL }];
 
