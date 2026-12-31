@@ -84,6 +84,10 @@ test("compatibility: legacy allows plain files/folders but fails closed for encr
     legacy: true,
   });
   assert.equal(checkSendCompatibility({ mode: "legacy", kind: "folder", encrypted: false, manifest: folder }).ok, true);
+  const emptyFolder = folderManifest({ entries: [], dirs: ["docs/empty"] });
+  const emptyLegacy = checkSendCompatibility({ mode: "legacy", kind: "folder", encrypted: false, manifest: emptyFolder });
+  assert.equal(emptyLegacy.ok, false);
+  assert.equal((emptyLegacy as any).reason, "legacy_empty_folder_unsupported");
   const encFolder = checkSendCompatibility({ mode: "legacy", kind: "folder", encrypted: true, manifest: folder });
   assert.equal(encFolder.ok, false);
   assert.equal((encFolder as any).reason, "legacy_peer_no_folder_encryption");

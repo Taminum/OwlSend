@@ -129,11 +129,6 @@ export interface EntryStartMessage {
   id: string;
   index: number;
   size: number;
-  // Only for single/batch files and only when unencrypted. Folder entry names
-  // come from the (possibly encrypted) manifest, never from this message.
-  name?: string;
-  encName?: string;
-  mimeType?: string;
 }
 
 export interface EntryChunkMessage {

@@ -88,6 +88,9 @@ export function checkSendCompatibility(args: {
       : new Set<string>(args.capabilities ?? []);
   if (mode === "legacy") {
     if (kind === "folder" && encrypted) return { ok: false, reason: "legacy_peer_no_folder_encryption" };
+    if (kind === "folder" && manifest.entries.length === 0) {
+      return { ok: false, reason: "legacy_empty_folder_unsupported" };
+    }
     if (kind === "folder") {
       const legacyManifest = {
         type: "manifest",
@@ -313,9 +316,11 @@ export interface NormalizeManifestInput {
 export function normalizeManifestForSend(
   input: NormalizeManifestInput,
   kind: TransferKind,
+  opts: { idPrefix?: string } = {},
 ): { ok: true; manifest: NormalizedManifest } | { ok: false; reason: string } {
   if (!Array.isArray(input.entries)) return { ok: false, reason: "invalid_entries" };
   if (input.entries.length > TRANSFER_LIMITS.maxEntries) return { ok: false, reason: "too_many_entries" };
+  const idPrefix = opts.idPrefix ?? "e";
 
   const used = new Set<string>();
   const entries: ManifestFileInput[] = [];
@@ -339,7 +344,7 @@ export function normalizeManifestForSend(
     }
     used.add(key);
     entries.push({
-      id: `e${i}`,
+      id: `${idPrefix}${i}`,
       relativePath,
       size: raw.size,
       mimeType: raw.mimeType,

@@ -30,7 +30,13 @@ export const TRANSFER_LIMITS = {
   // Wire bounds
   maxControlBytes: 64 * 1024,
   maxChunkBytes: CHUNK_SIZE + 16, // AES-GCM tag overhead
-  ackIntervalBytes: 16 * 1024 * 1024,
+  // Receiver flow control: the receiver acks every 4 MiB, and the sender stops
+  // sending a new chunk while more than 16 MiB are unacknowledged. Combined
+  // with the 4 MiB data-channel high-water mark this bounds the receiver's
+  // in-flight queue (and thus memory) independently of the file size.
+  ackIntervalBytes: 4 * 1024 * 1024,
+  senderWindowBytes: 16 * 1024 * 1024,
+  receiverQueueLimitBytes: 32 * 1024 * 1024,
 
   // Bounded in-memory fallback when no streaming sink (OPFS/FSA/native) exists
   maxInMemoryBytes: 128 * 1024 * 1024,
