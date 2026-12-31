@@ -3,6 +3,7 @@ import { z } from "zod";
 import { prisma } from "../db";
 import { parseBody } from "../http";
 import { requireAuth, serializeUser } from "../auth/session";
+import { rateLimited } from "../rateLimit";
 
 // Contacts are directed edges (owner -> contact). A relationship is only
 // "accepted" when both edges exist, so nobody lands in your contacts — or
@@ -20,6 +21,16 @@ export async function registerContactRoutes(app: FastifyInstance): Promise<void>
   // Add (or accept) a contact. Idempotent: creating an edge that already exists
   // is a no-op. If the reverse edge exists, this makes the relationship mutual.
   app.post("/contacts", { preHandler: requireAuth }, async (request, reply) => {
+    // Adding by email reveals whether an account exists; keep that lookup slow
+    // to enumerate by limiting both per account and per IP.
+    if (
+      rateLimited(reply, [
+        { key: `contacts:add:ip:${request.ip}`, limit: 60, windowMs: 60 * 60_000 },
+        { key: `contacts:add:user:${request.user.sub}`, limit: 30, windowMs: 60 * 60_000 },
+      ])
+    ) {
+      return;
+    }
     const body = parseBody(addSchema, request, reply);
     if (!body) return;
     const me = request.user.sub;

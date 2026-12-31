@@ -7,7 +7,8 @@
   "types": "./src/index.ts",
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "test:e2e": "node --experimental-strip-types e2e/e2ee.spec.ts"
+    "test:e2e": "node --experimental-strip-types e2e/e2ee.spec.ts",
+    "test:room-code": "node --experimental-strip-types --test e2e/roomCode.spec.ts"
   },
   "devDependencies": {
     "typescript": "^5.6.3"

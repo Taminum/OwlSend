@@ -1,7 +1,11 @@
 # Signaling server image.
 # The build context MUST be the repo root (it needs the pnpm workspace):
 #   docker build -f packages/signaling/Dockerfile -t owlsend-signaling .
-#   docker run -p 8080:8080 owlsend-signaling
+#   docker run -p 8080:8080 \
+#     -e JWT_SECRET=... -e INTERNAL_SECRET=... \
+#     -e ALLOWED_ORIGINS=https://your-domain \
+#     -e API_INTERNAL_URL=http://your-api owlsend-signaling
+# (NODE_ENV=production below, so it refuses to start without strong secrets.)
 
 # ---- builder: install workspace, bundle server (inlines @owlsend/shared) ----
 FROM node:20-alpine AS builder

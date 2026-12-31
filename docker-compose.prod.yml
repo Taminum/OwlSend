@@ -43,6 +43,9 @@ services:
       STUN_URL: ${STUN_URL:-stun:stun.l.google.com:19302}
       TURN_SECRET: ${TURN_SECRET:-}
       TURN_URLS: ${TURN_URLS:-}
+      # Caddy is the only thing that can reach this container on the compose
+      # network, so trust its (private-range) address for X-Forwarded-For.
+      TRUSTED_PROXIES: "${TRUSTED_PROXIES:-10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,127.0.0.1/32}"
     depends_on:
       postgres:
         condition: service_healthy
@@ -53,11 +56,15 @@ services:
     restart: unless-stopped
     command: node packages/signaling/dist/server.js
     environment:
+      NODE_ENV: production
       PORT: 8080
       # Must match the API's JWT_SECRET / INTERNAL_API_SECRET.
       JWT_SECRET: ${JWT_SECRET:?JWT_SECRET is required}
       INTERNAL_SECRET: ${INTERNAL_SECRET:?INTERNAL_SECRET is required}
       API_INTERNAL_URL: http://api:8081
+      # Browser origin served through Caddy (same origin as the app).
+      ALLOWED_ORIGINS: https://${RS_DOMAIN:?RS_DOMAIN is required}
+      TRUSTED_PROXIES: "${TRUSTED_PROXIES:-10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,127.0.0.1/32}"
     depends_on:
       - api
 

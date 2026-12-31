@@ -15,7 +15,12 @@ import { registerTurnRoutes } from "./routes/turn";
 const AUTH_COOKIE = "token";
 
 async function main(): Promise<void> {
-  const app = Fastify({ logger: true });
+  // Behind Caddy (or another configured proxy) trust X-Forwarded-For so
+  // request.ip is the real client, not the proxy container's address.
+  const app = Fastify({
+    logger: true,
+    trustProxy: env.TRUSTED_PROXIES.length > 0 ? env.TRUSTED_PROXIES : false,
+  });
 
   await app.register(cors, { origin: env.WEB_ORIGIN, credentials: true });
   await app.register(cookie);

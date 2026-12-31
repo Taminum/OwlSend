@@ -310,6 +310,9 @@ RS_PROXY_NETWORK=$PROXY_NETWORK
 JWT_SECRET=$JWT_SECRET
 INTERNAL_SECRET=$INTERNAL_SECRET
 POSTGRES_PASSWORD=$POSTGRES_PASSWORD
+# Proxies whose X-Forwarded-For header the API and signaling trust. Caddy runs
+# on the compose network, so its address is in a private Docker range.
+TRUSTED_PROXIES=${TRUSTED_PROXIES:-10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,127.0.0.1/32}
 
 # --- TURN relay ---
 # Empty COMPOSE_PROFILES means no local coturn. If you enable it by hand, make

@@ -55,6 +55,18 @@ pnpm dev:signaling
 pnpm dev:web
 ```
 
+`pnpm dev:signaling` starts in development mode and works out of the box for
+code-based transfers: if `JWT_SECRET` / `INTERNAL_SECRET` are unset it generates
+ephemeral random secrets for that process and logs a warning. To use accounts,
+contacts or pairing in local dev, set the same strong secrets on both services
+(the API's `INTERNAL_API_SECRET` must match signaling's `INTERNAL_SECRET`), e.g.:
+
+```bash
+export JWT_SECRET=$(openssl rand -hex 32)
+export INTERNAL_SECRET=$(openssl rand -hex 32)
+export INTERNAL_API_SECRET=$INTERNAL_SECRET
+```
+
 Open the app in two tabs (or two devices on the same network): create a room in
 one, join with the code in the other, then drag a file onto the drop zone.
 
@@ -177,7 +189,33 @@ Copy `packages/web/.env.example` to `packages/web/.env` and set:
 | `VITE_TURN_USERNAME`    | TURN username                                                  |
 | `VITE_TURN_CREDENTIAL`  | TURN credential                                                |
 
-The signaling server reads `PORT` (default `8080`).
+### Server configuration (signaling + API)
+
+The signaling server reads:
+
+| Variable                  | Purpose                                                                                   |
+| ------------------------- | ----------------------------------------------------------------------------------------- |
+| `PORT`                    | Listen port (default `8080`)                                                              |
+| `NODE_ENV`                | Set to `production` on a real deployment; production **refuses to start** without strong, non-default secrets |
+| `JWT_SECRET`              | Must match the API's `JWT_SECRET`; at least 32 chars, not a known default, in production   |
+| `INTERNAL_SECRET`         | Must match the API's `INTERNAL_API_SECRET`; same strength rules in production              |
+| `API_INTERNAL_URL`        | API base URL for internal calls (default `http://localhost:8081`)                         |
+| `ALLOWED_ORIGINS`         | Comma-separated browser origins allowed to open the WebSocket (dev defaults to localhost:5173/4173/8080; set e.g. `https://your-domain` in production) |
+| `TRUSTED_PROXIES`         | Comma-separated proxy IPs/CIDRs whose `X-Forwarded-For` is trusted (prod compose defaults to Docker private ranges) |
+| `MAX_ROOMS`, `MAX_SOCKETS`, `MAX_SOCKETS_PER_IP` | Room/connection limits (defaults `1000`, `5000`, `30`)                         |
+| `PRESENCE_TTL_MS`, `PRESENCE_CHECK_INTERVAL_MS` | Authenticated presence session lifetime (default 30 min) and re-check interval (60 s) |
+
+In development (`NODE_ENV` not `production`), missing `JWT_SECRET` /
+`INTERNAL_SECRET` are replaced by per-process ephemeral secrets with a warning
+so local code-room transfers still work without any env. Never run production
+with those ephemeral secrets — the API and signaling won't share them, and
+anyone could forge tokens if a default were used.
+
+The API reads `PORT` (default `8081`), `DATABASE_URL`, `WEB_ORIGIN`,
+`COOKIE_SECURE`, `JWT_SECRET`, `INTERNAL_API_SECRET`, `STUN_URL`, `TURN_SECRET`,
+`TURN_URLS`, `TURN_TTL` (credential lifetime in seconds, default `900` — 15 min),
+and `TRUSTED_PROXIES` (same format as signaling; set when running behind
+Caddy/another reverse proxy so `request.ip` is the real client).
 
 ### How the relay is authenticated
 
@@ -196,7 +234,9 @@ The `VITE_TURN_*` build vars still take precedence when set, for deployments
 pointed at a hosted provider that issues its own long-lived credentials.
 
 The endpoint is intentionally unauthenticated — code-based transfers have no
-account and need the relay too — so it is rate-limited per IP.
+account and need the relay too — so it is rate-limited per real client IP (and
+per session when a valid session is present). Credentials expire after
+`TURN_TTL` seconds (default 15 minutes).
 
 ## Deploy
 
@@ -213,8 +253,18 @@ hosting providers.
   ```bash
   # build context is the repo root
   docker build -f packages/signaling/Dockerfile -t owlsend-signaling .
-  docker run -p 8080:8080 owlsend-signaling
+  docker run -p 8080:8080 \
+    -e JWT_SECRET="$(openssl rand -hex 32)" \
+    -e INTERNAL_SECRET="$(openssl rand -hex 32)" \
+    -e ALLOWED_ORIGINS="https://your-domain" \
+    -e API_INTERNAL_URL="https://your-api-internal" \
+    owlsend-signaling
   ```
+
+  The image sets `NODE_ENV=production`, so it exits with an error if
+  `JWT_SECRET` / `INTERNAL_SECRET` are missing, short or known defaults. Pass
+  the same `JWT_SECRET` to the API and keep `INTERNAL_SECRET` equal to the API's
+  `INTERNAL_API_SECRET`.
 
 - **TURN** (for the fraction of users behind symmetric NATs where direct P2P
   can't be established) — the installer runs [coturn](https://github.com/coturn/coturn)
