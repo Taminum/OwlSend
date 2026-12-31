@@ -1,4 +1,5 @@
 import type { IncomingFolder } from "./fileTransfer";
+import { humanReason } from "./transfer/errors";
 
 export interface Transfer {
   id: string;
@@ -6,12 +7,20 @@ export interface Transfer {
   size: number;
   direction: "send" | "receive";
   transferred: number;
-  url?: string; // object URL, set on received files once complete
+  blob?: Blob; // received file bytes; object URLs are minted on demand and revoked
   mimeType?: string; // set on received files, for preview
   savedPath?: string; // set when the desktop shell auto-saved it to disk
   speed?: number; // live transfer speed in bytes/sec (smoothed); null while calibrating
   etaSeconds?: number; // estimated seconds remaining
   rateHistory?: number[]; // recent rate samples, for the speedometer sparkline
+  // v2 receipts: verified means the receiver matched the sender's SHA-256 and
+  // acknowledged it. legacy means an older peer without digests/receipts.
+  verified?: boolean;
+  legacy?: boolean;
+  failed?: boolean;
+  canceled?: boolean;
+  reason?: string;
+  release?: () => Promise<void>; // drop the underlying staged artifact
 }
 
 // A folder transfer shows as a single collapsed row (X of Y files) rather than
@@ -26,7 +35,10 @@ export interface FolderTransfer {
   totalBytes: number;
   done: boolean;
   failed?: boolean;
+  canceled?: boolean;
   reason?: string;
+  verified?: boolean;
+  legacy?: boolean;
   incoming?: IncomingFolder; // received folder, for save/zip
   savedPath?: string; // set when the desktop shell auto-saved it to disk
   // The manifest in send order, for the folder tree view. Files stream
@@ -59,4 +71,14 @@ export function failureReasonText(reason?: string): string {
     default:
       return "Interrupted before finishing";
   }
+}
+
+// Human-readable reason for a failed/canceled transfer, from v2 or legacy codes.
+export function transferReasonText(reason?: string, canceled?: boolean): string {
+  if (canceled) return "Canceled";
+  if (!reason) return "Interrupted before finishing";
+  if (reason === "connection_failed" || reason === "connection_closed" || reason === "channel_closed") {
+    return failureReasonText(reason);
+  }
+  return humanReason(reason);
 }

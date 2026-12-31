@@ -1,0 +1,124 @@
+import type { TransferKind } from "@owlsend/shared";
+
+export type ProtocolMode = "pending" | "v2" | "legacy" | "incompatible";
+
+export interface SendProgress {
+  id: string;
+  sent: number;
+  total: number;
+}
+
+export interface SendStart {
+  id: string;
+  name: string;
+  size: number;
+}
+
+export interface ReceiveProgress {
+  id: string;
+  received: number;
+  total: number;
+  name?: string;
+}
+
+export interface IncomingFile {
+  id: string;
+  name: string;
+  size: number;
+  mimeType: string;
+  blob?: Blob; // absent when a native auto-save sink wrote straight to disk
+  sha256?: string;
+  // v2: verified against the sender's SHA-256 and an explicit receipt was sent.
+  // legacy: old peer, no sender digest/receipt available.
+  verified?: boolean;
+  legacy?: boolean;
+  savedPath?: string;
+  release?: () => Promise<void>;
+}
+
+// --- Folder types ---
+export interface FolderEntry {
+  relativePath: string;
+  file: File;
+}
+
+export interface FolderStart {
+  folderId: string;
+  folderName: string;
+  totalFiles: number;
+  totalBytes: number;
+  entries: { id: string; relativePath: string; size: number }[];
+  dirs?: string[];
+}
+
+export interface FolderProgress {
+  folderId: string;
+  filesDone: number;
+  totalFiles: number;
+  bytesTransferred: number;
+  totalBytes: number;
+}
+
+export interface IncomingFolder {
+  folderId: string;
+  folderName: string;
+  files: { relativePath: string; blob: Blob }[];
+  dirs?: string[];
+  verified?: boolean;
+  legacy?: boolean;
+  savedPath?: string;
+  release?: () => Promise<void>;
+}
+
+export interface SendReceipt {
+  id: string;
+  name: string;
+  size: number;
+  ok: boolean;
+  verified: boolean;
+  legacy: boolean;
+  canceled?: boolean;
+  reason?: string;
+  sha256?: string;
+}
+
+export interface FolderReceipt {
+  folderId: string;
+  folderName: string;
+  ok: boolean;
+  verified: boolean;
+  legacy: boolean;
+  canceled?: boolean;
+  reason?: string;
+  filesDone: number;
+  totalFiles: number;
+  bytesTransferred: number;
+  totalBytes: number;
+}
+
+export interface ReceiveAborted {
+  transferId: string;
+  kind: TransferKind;
+  reason: string;
+  canceled?: boolean;
+  entryIds: string[];
+  folderId?: string;
+}
+
+export interface SourceEntry {
+  relativePath: string;
+  size: number;
+  mimeType: string;
+  lastModified?: number;
+  readSlice(offset: number, length: number): Promise<ArrayBuffer>;
+}
+
+export function fileSourceEntry(relativePath: string, file: File): SourceEntry {
+  return {
+    relativePath,
+    size: file.size,
+    mimeType: file.type || "application/octet-stream",
+    lastModified: file.lastModified,
+    readSlice: (offset, length) => file.slice(offset, offset + length).arrayBuffer(),
+  };
+}

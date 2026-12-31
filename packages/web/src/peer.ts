@@ -3,72 +3,53 @@ import type {
   ServerToClientMessage,
   CallFailureReason,
   DataChannelMessage,
+  HelloMessage,
 } from "@owlsend/shared";
-import { randomSalt, randomNonce, deriveKey, encryptName, toBase64 } from "@owlsend/shared";
 import {
-  FileReceiver,
-  sendFolder as sendFolderOverChannel,
-  streamFileBody,
-  sendControl,
-  type StreamCrypto,
-  type IncomingFile,
-  type IncomingFolder,
-  type FolderEntry,
-  type FolderStart,
-  type FolderProgress,
-  type SendStart,
-  type SendProgress,
-  type ReceiveProgress,
-} from "./fileTransfer";
+  PROTOCOL_VERSION,
+  TRANSFER_LIMITS,
+  isV2Message,
+  localCapabilities,
+  negotiateProtocol,
+} from "@owlsend/shared";
+import { TransferReceiver } from "./transfer/transferReceiver";
+import { TransferSender } from "./transfer/transferSender";
+import { humanReason, TransferError } from "./transfer/errors";
+import { nativeStreamingAvailable } from "./transfer/native";
+import type {
+  FolderEntry,
+  FolderProgress,
+  FolderReceipt,
+  FolderStart,
+  IncomingFile,
+  IncomingFolder,
+  ProtocolMode,
+  ReceiveAborted,
+  ReceiveProgress,
+  SendProgress,
+  SendReceipt,
+  SendStart,
+} from "./transfer/types";
 import { getIceServers, primeIceServers } from "./iceConfig";
 
-// Same-origin in production (Caddy proxies /ws); wss:// vs ws:// follows the
-// page protocol, so the prebuilt image needs no domain baked in. Overridden by
-// VITE_SIGNALING_URL (dev compose); `vite dev` uses the local signaling port.
-// `||`, not `??`: an empty (declared-but-unset) build arg inlines "", which `??`
-// would keep — `new WebSocket("")` throws. `||` falls through to the origin.
 const DEFAULT_SIGNALING_URL =
   import.meta.env.VITE_SIGNALING_URL ||
   (import.meta.env.DEV || typeof window === "undefined"
     ? "ws://localhost:8080"
     : `${window.location.protocol === "https:" ? "wss" : "ws"}://${window.location.host}/ws`);
 
-// How long a dropped connection may take to recover via ICE restart before the
-// transfer is given up as failed. WebRTC uses "disconnected" for a blip that
-// may self-heal, so we wait rather than failing on the first sign of trouble.
 const GRACE_MS = 30_000;
-
-// Full-reconnect (survive a TOTAL connection loss, not just an ICE blip): when
-// ICE-restart on the same connection can't recover it, the original caller
-// re-places the call over the still-live presence socket and both sides resume
-// from where they left off. Retried with backoff over roughly a two-minute
-// window before the transfer is finally declared failed.
-const RECONNECT_MAX_ATTEMPTS = 8; // real call attempts (initiator) before giving up
-const RECONNECT_MAX_TICKS = 16; // hard cap on retry ticks, so a waiting answerer that never gets re-called still gives up
+const RECONNECT_MAX_ATTEMPTS = 8;
+const RECONNECT_MAX_TICKS = 16;
 const RECONNECT_BASE_MS = 2_000;
 const RECONNECT_MAX_DELAY_MS = 20_000;
-
-// The single-file send currently in flight, so a reconnect can resume it.
-interface ActiveSend {
-  id: string;
-  file: File;
-  nextSeq: number;
-  aborter: AbortController;
-  ackedSeq: number;
-  crypto?: StreamCrypto;
-  resolve: () => void;
-  reject: (err: Error) => void;
-}
 
 type SignalPayload =
   | { kind: "sdp"; description: RTCSessionDescriptionInit }
   | { kind: "candidate"; candidate: RTCIceCandidateInit };
 
-// "direct-local" = both host candidates (same LAN, fastest); "direct" = a direct
-// P2P path via public/reflexive addresses; "relay" = routed through TURN (slow).
 export type ConnectionType = "direct-local" | "direct" | "relay" | "unknown";
 
-// Read the selected ICE candidate pair from getStats() to classify the path.
 async function classifyConnection(pc: RTCPeerConnection): Promise<ConnectionType> {
   try {
     const stats = await pc.getStats();
@@ -98,8 +79,6 @@ async function classifyConnection(pc: RTCPeerConnection): Promise<ConnectionType
   }
 }
 
-// Parse a signaling frame defensively: a malformed message must never throw out
-// of a WebSocket message handler.
 function parseSignaling(data: unknown): ServerToClientMessage | null {
   if (typeof data !== "string") return null;
   try {
@@ -117,37 +96,45 @@ export class PeerConnection {
   private ws: WebSocket | null = null;
   private pc: RTCPeerConnection | null = null;
   private channel: RTCDataChannel | null = null;
-  private receiver = new FileReceiver();
-  // Signals can race the local RTCPeerConnection's own creation (e.g. an ICE
-  // candidate arriving before 'ready' has been processed) — queue and flush.
+  private receiver = new TransferReceiver();
+  private sender = new TransferSender();
   private pendingSignals: SignalPayload[] = [];
-  // Reconnect state (same-session ICE-restart resume).
   private initiator = false;
   private reconnecting = false;
   private graceTimer: ReturnType<typeof setTimeout> | null = null;
-  private activeSend: ActiveSend | null = null;
-  // Out-of-band E2EE passphrase. Applies to single-file sends (encrypt) and to
-  // receiving an encrypted transfer (decrypt). null = no application-layer
-  // encryption (DTLS still applies).
   private passphrase: string | null = null;
-  // Full-reconnect state. lastTarget is who to re-call (only the original caller
-  // does); fullReconnecting guards the retry loop; closing suppresses reconnect
-  // when we're intentionally tearing down.
   private lastTarget: { kind: "device" | "contact"; id: string } | null = null;
   private fullReconnecting = false;
-  private fullAttempts = 0; // real call attempts made (initiator)
-  private fullTicks = 0; // total retry ticks (also advances while waiting/ws-not-ready)
+  private fullAttempts = 0;
+  private fullTicks = 0;
   private fullTimer: ReturnType<typeof setTimeout> | null = null;
   private closing = false;
-  // True on the persistent, authenticated presence connection (contact/device
-  // flow). Room-code transfers aren't persistent and can't be re-called, so they
-  // fail fast on a total loss instead of waiting to reconnect.
   private isPersistent = false;
 
-  // Set the E2EE passphrase for both roles. Never transmitted anywhere.
+  // Protocol negotiation. `mode` is the live mode, `sessionMode` remembers the
+  // first negotiated mode so a reconnect can never downgrade a v2 session to
+  // legacy just because a hello frame was delayed.
+  private mode: ProtocolMode = "pending";
+  private sessionMode: "v2" | "legacy" | null = null;
+  private capabilities: Set<string> = new Set();
+  private negotiationTimer: ReturnType<typeof setTimeout> | null = null;
+  private negotiationPromise: Promise<ProtocolMode> | null = null;
+  private negotiationResolve: ((mode: ProtocolMode) => void) | null = null;
+  private forceLegacy = false;
+
   setPassphrase(passphrase: string | null): void {
     this.passphrase = passphrase || null;
     this.receiver.setPassphrase(this.passphrase);
+    this.sender.setPassphrase(this.passphrase);
+  }
+
+  // Desktop contact flow: decide whether the receiver may stream straight into
+  // the native auto-save folder.
+  setAutoSaveConfig(enabled: boolean): void {
+    this.receiver.setSinkEnvironment({
+      nativeAutoSave: Boolean(enabled),
+      nativeStreaming: nativeStreamingAvailable(),
+    });
   }
 
   onConnected: () => void = () => {};
@@ -156,48 +143,48 @@ export class PeerConnection {
   onIncomingFolder: (folder: IncomingFolder) => void = () => {};
   onSendStart: (start: SendStart) => void = () => {};
   onSendProgress: (progress: SendProgress) => void = () => {};
+  onSendReceipt: (receipt: SendReceipt) => void = () => {};
   onReceiveProgress: (progress: ReceiveProgress) => void = () => {};
   onFolderStart: (start: FolderStart, direction: "send" | "receive") => void = () => {};
   onFolderProgress: (progress: FolderProgress, direction: "send" | "receive") => void = () => {};
+  onFolderReceipt: (receipt: FolderReceipt) => void = () => {};
+  onReceiveAborted: (info: ReceiveAborted) => void = () => {};
   onError: (message: string) => void = () => {};
   onAuthed: (userId: string) => void = () => {};
-  // The authenticated presence socket closed (proxy idle-timeout, network drop,
-  // backgrounding). Lets the presence layer reconnect rather than sit on a dead
-  // socket that still looks "online".
   onSignalingClosed: () => void = () => {};
-  // How the peers ended up connected — surfaced so the UI can warn when a
-  // transfer is being relayed (slow) instead of going direct.
   onConnectionType: (type: ConnectionType) => void = () => {};
   onCallFailed: (reason: CallFailureReason) => void = () => {};
   onPresenceSnapshot: (online: string[]) => void = () => {};
   onPresenceUpdate: (userId: string, online: boolean) => void = () => {};
   onMyDevicesSnapshot: (online: string[]) => void = () => {};
   onMyDeviceUpdate: (deviceId: string, online: boolean) => void = () => {};
-  // Fired when the connection drops and while it's trying to recover, and again
-  // once it's back — for a "Reconnecting…" indicator.
   onReconnecting: () => void = () => {};
   onReconnected: () => void = () => {};
 
   constructor(private signalingUrl: string = DEFAULT_SIGNALING_URL) {
-    // Start fetching TURN credentials now: by the time a peer connection is
-    // actually built (after a full round trip through signaling) they're cached,
-    // so getIceServers() can stay synchronous.
     void primeIceServers();
+    if (typeof window !== "undefined" && (window as unknown as { __owlsendForceLegacy?: boolean }).__owlsendForceLegacy) {
+      this.forceLegacy = true;
+    }
     this.receiver.onFile = (file) => this.onIncomingFile(file);
     this.receiver.onProgress = (progress) => this.onReceiveProgress(progress);
     this.receiver.onFolderStart = (s) => this.onFolderStart(s, "receive");
     this.receiver.onFolderProgress = (p) => this.onFolderProgress(p, "receive");
     this.receiver.onFolder = (folder) => this.onIncomingFolder(folder);
-    this.receiver.onError = (_id, reason) => {
-      const messages: Record<string, string> = {
-        not_enough_space: "Not enough local storage space to receive this file.",
-        passphrase_required: "This transfer is encrypted — enter the sender's passphrase to receive it.",
-        bad_passphrase: "Incorrect passphrase.",
-      };
-      this.onError(messages[reason] ?? "Failed to save the received file to disk.");
-    };
-    // Receiver sends chunk-acks / resume-requests back over the data channel.
+    this.receiver.onError = (_id, reason) => this.onError(humanReason(reason));
     this.receiver.onSendControl = (msg) => this.sendChannelControl(msg);
+    this.receiver.onTransferDelivered = () => {
+      this.reportTransferComplete();
+    };
+    this.receiver.onAborted = (info) => this.onReceiveAborted(info);
+
+    this.sender.onSendStart = (s) => this.onSendStart(s);
+    this.sender.onSendProgress = (p) => this.onSendProgress(p);
+    this.sender.onSendReceipt = (r) => this.onSendReceipt(r);
+    this.sender.onFolderStart = (s) => this.onFolderStart(s, "send");
+    this.sender.onFolderProgress = (p) => this.onFolderProgress(p, "send");
+    this.sender.onFolderReceipt = (r) => this.onFolderReceipt(r);
+    this.sender.onSendControl = (msg) => this.sendChannelControl(msg);
   }
 
   createRoom(burnAfterRead = false): Promise<string> {
@@ -220,8 +207,6 @@ export class PeerConnection {
     });
   }
 
-  // Tell signaling the whole transfer finished — invalidates a burn-after-read
-  // code for any further joins.
   reportTransferComplete(): void {
     if (this.ws?.readyState === WebSocket.OPEN) this.send({ type: "transfer-complete" });
   }
@@ -246,11 +231,6 @@ export class PeerConnection {
     });
   }
 
-  // --- Authenticated, persistent presence connection (contact-based flow) ---
-
-  // Opens a long-lived signaling socket, authenticates it (registering presence)
-  // and resolves with the user's id. The socket stays open to receive incoming
-  // calls and to place outgoing ones.
   connectAuthenticated(token: string): Promise<string> {
     this.isPersistent = true;
     return new Promise((resolve, reject) => {
@@ -271,120 +251,139 @@ export class PeerConnection {
       if (ws.readyState === WebSocket.OPEN) doAuth();
       else ws.addEventListener("open", doAuth);
       ws.addEventListener("error", () => reject(new Error("Signaling connection failed")));
-      // Only the presence socket carries this: a close means we've silently gone
-      // offline and should reconnect. (Room-flow sockets close normally at end.)
       ws.addEventListener("close", () => this.onSignalingClosed());
     });
   }
 
-  // Places a codeless call to an online mutual contact. The resulting `ready`
-  // (or `call-failed`) arrives via the persistent socket's message handler.
   callContact(targetUserId: string): void {
     this.lastTarget = { kind: "contact", id: targetUserId };
     this.send({ type: "call", targetUserId });
   }
 
-  // Codeless call to one of my own online paired devices (self-send).
   callDevice(targetDeviceId: string): void {
     this.lastTarget = { kind: "device", id: targetDeviceId };
     this.send({ type: "call-device", targetDeviceId });
   }
 
-  // Resumable single-file send. Resolves when the file fully arrives (across any
-  // reconnects), rejects if the connection is lost past the grace window. When a
-  // passphrase is set, the chunks and filename are E2E-encrypted first.
-  async sendFile(file: File): Promise<void> {
-    if (!this.channel || this.channel.readyState !== "open") {
-      throw new Error("No open peer connection to send over");
-    }
-    const id = crypto.randomUUID();
+  // --- Negotiation ----------------------------------------------------------
 
-    let sendCrypto: StreamCrypto | undefined;
-    let encName: string | undefined;
-    let header: { salt: string; nonce: string } | undefined;
-    if (this.passphrase) {
-      const salt = randomSalt();
-      const nonce = randomNonce();
-      const key = await deriveKey(this.passphrase, salt);
-      encName = await encryptName(key, file.name, nonce, id);
-      header = { salt: toBase64(salt), nonce: toBase64(nonce) };
-      sendCrypto = { key, nonce };
+  private finishNegotiation(mode: ProtocolMode, capabilities?: Set<string>): void {
+    if (this.mode !== "pending") return;
+    if (this.negotiationTimer) {
+      clearTimeout(this.negotiationTimer);
+      this.negotiationTimer = null;
     }
-
-    this.onSendStart({ id, name: file.name, size: file.size });
-    sendControl(this.channel, {
-      type: "file-start",
-      id,
-      name: sendCrypto ? "" : file.name, // real name travels encrypted in encName
-      size: file.size,
-      mimeType: file.type || "application/octet-stream",
-      encName,
-      crypto: header,
-    });
-    return new Promise<void>((resolve, reject) => {
-      this.activeSend = {
-        id,
-        file,
-        nextSeq: 0,
-        aborter: new AbortController(),
-        ackedSeq: -1,
-        crypto: sendCrypto,
-        resolve,
-        reject,
-      };
-      void this.pumpSend();
-    });
+    this.mode = mode;
+    if (mode === "v2" || mode === "legacy") this.sessionMode = mode;
+    if (capabilities) this.capabilities = capabilities;
+    this.sender.setNegotiation(mode, this.capabilities);
+    this.receiver.setMode(mode);
+    if (mode === "incompatible") this.onError(humanReason("incompatible_peer_capabilities"));
+    const resolve = this.negotiationResolve;
+    this.negotiationResolve = null;
+    this.negotiationPromise = null;
+    resolve?.(mode);
   }
 
-  private async pumpSend(): Promise<void> {
-    const s = this.activeSend;
-    if (!s || !this.channel) return;
-    const aborter = s.aborter; // this pump's aborter; a newer pump replaces it
-    const result = await streamFileBody(
-      this.channel,
-      s.id,
-      s.file,
-      (sent) => this.onSendProgress({ id: s.id, sent, total: s.file.size }),
-      { startSeq: s.nextSeq, signal: aborter.signal, crypto: s.crypto },
-    );
-    // Superseded (transfer replaced) or a newer pump took over (aborter swapped):
-    // don't touch shared state the live pump now owns.
-    if (this.activeSend !== s || s.aborter !== aborter) return;
-    if (result.completed) {
-      sendControl(this.channel, { type: "file-end", id: s.id });
-      this.activeSend = null;
-      s.resolve();
-    } else {
-      // Interrupted by a drop; remember where to pick up and wait for the
-      // receiver's resume-request once the connection is back.
-      s.nextSeq = result.nextSeq;
+  private beginNegotiation(): void {
+    if (this.sessionMode) {
+      this.mode = this.sessionMode;
+      this.sender.setNegotiation(this.mode, this.capabilities);
+      this.receiver.setMode(this.mode);
+      if (!this.forceLegacy) {
+        this.sendChannelControl({ type: "hello", protocol: PROTOCOL_VERSION, capabilities: localCapabilities() });
+      }
+      return;
     }
+    if (this.forceLegacy) {
+      this.finishNegotiation("legacy");
+      return;
+    }
+    this.mode = "pending";
+    this.receiver.setMode("pending");
+    this.sender.setNegotiation("pending", this.capabilities);
+    this.sendChannelControl({ type: "hello", protocol: PROTOCOL_VERSION, capabilities: localCapabilities() });
+    if (this.negotiationTimer) clearTimeout(this.negotiationTimer);
+    this.negotiationTimer = setTimeout(() => {
+      this.negotiationTimer = null;
+      if (this.mode === "pending") this.finishNegotiation("legacy");
+    }, TRANSFER_LIMITS.negotiationTimeoutMs);
+  }
+
+  private handleHello(msg: HelloMessage): void {
+    if (this.forceLegacy) return; // simulate an old client that ignores hello
+    if (this.mode !== "pending") return;
+    if (!msg || typeof msg !== "object" || msg.type !== "hello") return;
+    const result = negotiateProtocol(localCapabilities(), msg);
+    if (result.ok) this.finishNegotiation(result.mode, result.capabilities);
+    else this.finishNegotiation("incompatible");
+  }
+
+  private async awaitNegotiation(): Promise<void> {
+    if (!this.channel || this.channel.readyState !== "open") {
+      throw new TransferError("not_connected");
+    }
+    if (this.mode === "pending") {
+      if (!this.negotiationPromise) {
+        this.negotiationPromise = new Promise<ProtocolMode>((resolve) => {
+          this.negotiationResolve = resolve;
+        });
+        // If the channel closed before the negotiation timer resolved it,
+        // resolve legacy now so the sender fails cleanly instead of waiting.
+        if (!this.negotiationTimer) this.beginNegotiation();
+      }
+      await this.negotiationPromise;
+    }
+    if (!this.channel || this.channel.readyState !== "open") {
+      throw new TransferError("not_connected");
+    }
+    if (this.mode === "incompatible") throw new TransferError("incompatible_peer");
+  }
+
+  async sendFile(file: File): Promise<void> {
+    await this.awaitNegotiation();
+    return this.sender.sendFile(file);
+  }
+
+  async sendFiles(files: File[]): Promise<void> {
+    await this.awaitNegotiation();
+    return this.sender.sendFiles(files);
+  }
+
+  async sendFolder(folderName: string, entries: FolderEntry[], dirs: string[] = []): Promise<void> {
+    await this.awaitNegotiation();
+    return this.sender.sendFolder(folderName, entries, dirs);
+  }
+
+  cancelTransfer(reason = "canceled"): boolean {
+    if (this.sender.hasActive()) return this.sender.cancel(reason);
+    if (this.receiver.hasInProgress()) {
+      void this.receiver.cancel(reason);
+      return true;
+    }
+    return false;
+  }
+
+  pauseTransfer(): boolean {
+    return this.sender.pause();
+  }
+
+  resumeTransfer(): boolean {
+    return this.sender.resume();
+  }
+
+  isPaused(): boolean {
+    return this.sender.isPaused();
   }
 
   private sendChannelControl(message: DataChannelMessage): void {
     if (this.channel && this.channel.readyState === "open") {
       try {
-        sendControl(this.channel, message);
+        this.channel.send(JSON.stringify(message));
       } catch {
         /* channel closing */
       }
     }
-  }
-
-  private onResumeRequest(id: string, fromSeq: number): void {
-    const s = this.activeSend;
-    if (!s || s.id !== id) {
-      this.sendChannelControl({ type: "resume-response", id, accepted: false, fromSeq: 0 });
-      return;
-    }
-    // Stop any pump already running (e.g. the proactive resume started on the
-    // reconnect channel-open) before starting one from the requested seq, so two
-    // pumps can't stream the same file at once.
-    s.aborter.abort();
-    s.nextSeq = fromSeq;
-    s.aborter = new AbortController();
-    this.sendChannelControl({ type: "resume-response", id, accepted: true, fromSeq });
-    void this.pumpSend();
   }
 
   // --- Reconnect state machine (driven by ICE connection state) ---
@@ -393,9 +392,7 @@ export class PeerConnection {
     if (this.reconnecting) return;
     this.reconnecting = true;
     this.onReconnecting();
-    // Stop the in-flight send; the pump remembers nextSeq.
-    this.activeSend?.aborter.abort();
-    // The original offerer re-offers with restarted ICE; the answerer just waits.
+    this.sender.onDisconnected();
     if (this.initiator && this.pc) {
       const pc = this.pc;
       try {
@@ -424,17 +421,14 @@ export class PeerConnection {
       this.graceTimer = null;
     }
     this.onReconnected();
-    // Whichever side is receiving asks to resume; a no-op on the sending side.
-    this.receiver.requestResume();
+    this.sender.onConnectionRestored();
+    void this.receiver.requestResume();
   }
 
   private onGraceExpired(): void {
     if (!this.reconnecting) return;
     this.reconnecting = false;
     this.graceTimer = null;
-    // ICE-restart on the same connection didn't recover it. If a transfer is
-    // still active on a re-callable (persistent) connection, escalate to a FULL
-    // reconnect (a fresh connection) and resume — rather than failing outright.
     if (this.hasActiveTransfer() && this.canReconnect()) {
       this.beginFullReconnect();
       return;
@@ -443,28 +437,20 @@ export class PeerConnection {
   }
 
   private hasActiveTransfer(): boolean {
-    return this.activeSend !== null || this.receiver.hasInProgress();
+    return this.sender.hasActive() || this.receiver.hasInProgress();
   }
 
-  // Whether a full reconnect is even possible: the caller can re-place the call
-  // (lastTarget), or this is the persistent presence connection that can receive
-  // the caller's re-call. Room-code transfers are neither → they fail fast.
   private canReconnect(): boolean {
     return this.lastTarget !== null || this.isPersistent;
   }
 
-  // Terminal failure: reject an in-flight send, drop partial receives, notify.
   private failTransfer(reason: string): void {
     this.endFullReconnect();
-    this.activeSend?.reject(new Error(reason));
-    this.activeSend = null;
+    this.sender.fail(reason);
     this.receiver.failAll(reason);
     this.onDisconnected(reason);
   }
 
-  // A total connection loss with a transfer still going. Keep the transfer state
-  // and try to rebuild a fresh connection to the same peer; the resume protocol
-  // then continues each side from its last contiguous seq.
   private loseConnection(reason: string): void {
     if (this.closing || this.fullReconnecting) return;
     if (this.hasActiveTransfer() && this.canReconnect()) this.beginFullReconnect();
@@ -481,15 +467,13 @@ export class PeerConnection {
       clearTimeout(this.graceTimer);
       this.graceTimer = null;
     }
-    this.activeSend?.aborter.abort(); // the pump remembers nextSeq
+    this.sender.onDisconnected();
     this.onReconnecting();
     this.scheduleFullReconnect();
   }
 
   private scheduleFullReconnect(): void {
     if (!this.fullReconnecting) return;
-    // Give up after enough real call attempts (initiator), or a hard tick cap so
-    // an answerer that never gets re-called doesn't wait forever.
     if (this.fullAttempts >= RECONNECT_MAX_ATTEMPTS || this.fullTicks >= RECONNECT_MAX_TICKS) {
       this.fullReconnecting = false;
       this.failTransfer("connection_lost");
@@ -503,11 +487,6 @@ export class PeerConnection {
   private attemptFullReconnect(): void {
     this.fullTimer = null;
     if (!this.fullReconnecting || this.closing) return;
-    // Only the original caller re-places the call, and only over an OPEN socket
-    // (sending on a reconnecting one throws). The answering side just waits for
-    // the resulting `ready`. A real call counts against the attempt budget; a
-    // skipped one (not initiator / ws not ready / awaiting re-auth) does not, so
-    // the presence socket's own reconnect can't burn the budget.
     if (this.initiator && this.lastTarget && this.ws?.readyState === WebSocket.OPEN) {
       const t = this.lastTarget;
       if (t.kind === "device") this.send({ type: "call-device", targetDeviceId: t.id });
@@ -527,14 +506,13 @@ export class PeerConnection {
     }
   }
 
-  // --- e2e-only hooks: exercise the resume protocol over the live channel.
-  // Headless WebRTC can't be network-partitioned reliably, so these drive the
-  // same code paths a real ICE restart would, without an actual outage. ---
+  // --- e2e / dev hooks ------------------------------------------------------
+
   _testAbortSend(): void {
-    this.activeSend?.aborter.abort();
+    this.sender._testAbortSend();
   }
   _testRequestResume(): void {
-    this.receiver.requestResume();
+    void this.receiver.requestResume();
   }
   _testForceFail(): void {
     this.reconnecting = true;
@@ -543,18 +521,33 @@ export class PeerConnection {
   _testReceiveProgress(): { id: string; received: number; total: number; contiguousSeq: number }[] {
     return this.receiver.snapshot();
   }
-
-  async sendFolder(folderName: string, entries: FolderEntry[]): Promise<void> {
-    if (!this.channel || this.channel.readyState !== "open") {
-      throw new Error("No open peer connection to send over");
-    }
-    await sendFolderOverChannel(
-      this.channel,
-      folderName,
-      entries,
-      (progress) => this.onFolderProgress(progress, "send"),
-      (start) => this.onFolderStart(start, "send"),
-    );
+  _testForceLegacy(): void {
+    this.forceLegacy = true;
+  }
+  _testCorruptNextChunk(): void {
+    this.sender._testCorruptNextChunk();
+  }
+  _testDropNextChunkPayload(): void {
+    this.sender._testDropNextChunkPayload();
+  }
+  _testFailSinkAfterBytes(bytes: number | null): void {
+    this.receiver._testFailSinkAfterBytes(bytes);
+  }
+  _testInjectControl(value: unknown): void {
+    this.receiver.handleMessage(typeof value === "string" ? value : JSON.stringify(value));
+  }
+  _testInjectBinary(bytes: ArrayBuffer | Uint8Array): void {
+    const buf = bytes instanceof ArrayBuffer ? bytes : bytes.slice().buffer;
+    this.receiver.handleMessage(buf as ArrayBuffer);
+  }
+  _testMode(): ProtocolMode {
+    return this.mode;
+  }
+  _testMetrics(): { queuedBytes: number; peakQueuedBytes: number; chunksReceived: number } {
+    return this.receiver.metrics();
+  }
+  _testHasActive(): boolean {
+    return this.hasActiveTransfer();
   }
 
   close(): void {
@@ -564,13 +557,18 @@ export class PeerConnection {
       clearTimeout(this.graceTimer);
       this.graceTimer = null;
     }
+    if (this.negotiationTimer) {
+      clearTimeout(this.negotiationTimer);
+      this.negotiationTimer = null;
+    }
+    this.sender.fail("closed");
+    this.receiver.dispose();
     this.channel?.close();
     this.pc?.close();
     this.ws?.close();
   }
 
   private connectSignaling(): WebSocket {
-    // No-op while the cached credential is still fresh.
     void primeIceServers();
     const ws = new WebSocket(this.signalingUrl);
     this.ws = ws;
@@ -579,9 +577,6 @@ export class PeerConnection {
   }
 
   private send(message: ClientToServerMessage): void {
-    // Guard readyState: sending on a CONNECTING socket (e.g. the presence socket
-    // mid its own reconnect) throws InvalidStateError, which — from a reconnect
-    // timer — would kill the retry loop and hang the transfer.
     if (this.ws && this.ws.readyState === WebSocket.OPEN) this.ws.send(JSON.stringify(message));
   }
 
@@ -596,14 +591,13 @@ export class PeerConnection {
         this.handleSignal(message.payload as SignalPayload);
         break;
       case "peer-left":
-        this.onDisconnected("peer_left");
+        if (this.hasActiveTransfer()) this.failTransfer("peer_left");
+        else this.onDisconnected("peer_left");
         break;
       case "authed":
         this.onAuthed(message.userId);
         break;
       case "call-failed":
-        // Mid-reconnect the peer may be momentarily unreachable; keep retrying on
-        // the schedule rather than surfacing a hard failure.
         if (this.fullReconnecting) break;
         this.onCallFailed(message.reason);
         break;
@@ -626,16 +620,12 @@ export class PeerConnection {
   }
 
   private setupPeerConnection(initiator: boolean): void {
-    // Tear down any previous peer connection so the persistent socket can host
-    // sequential calls without leaking RTCPeerConnections. Detach the handlers
-    // FIRST: this close is intentional (a re-send or a reconnect is replacing the
-    // connection), so it must not trip the disconnect/reconnect logic — otherwise
-    // a second send fires a spurious channel-close that can wedge the peer.
     if (this.channel) {
       this.channel.onclose = null;
       this.channel.onmessage = null;
       this.channel.onopen = null;
       this.channel.close();
+      this.receiver.onChannelClosed();
     }
     if (this.pc) {
       this.pc.onconnectionstatechange = null;
@@ -660,8 +650,6 @@ export class PeerConnection {
       }
     };
 
-    // "disconnected"/"failed" may be a transient blip — try to recover via ICE
-    // restart within the grace window rather than failing the transfer outright.
     pc.oniceconnectionstatechange = () => {
       const state = pc.iceConnectionState;
       if (state === "disconnected" || state === "failed") this.onConnectionInterrupted();
@@ -669,8 +657,6 @@ export class PeerConnection {
     };
 
     pc.onconnectionstatechange = () => {
-      // Real teardown only. Transient failures are handled via ICE state above.
-      // A close with a transfer still active escalates to a full reconnect.
       if (pc.connectionState === "closed") this.loseConnection("connection_closed");
     };
 
@@ -694,12 +680,11 @@ export class PeerConnection {
     for (const payload of queued) void this.applySignal(payload);
   }
 
-  // Classify the path (direct vs relayed) shortly after connect and report it.
   private reportConnectionType(): void {
     const pc = this.pc;
     if (!pc) return;
     setTimeout(() => {
-      if (this.pc !== pc) return; // superseded
+      if (this.pc !== pc) return;
       void classifyConnection(pc).then((t) => this.onConnectionType(t));
     }, 1200);
   }
@@ -707,64 +692,85 @@ export class PeerConnection {
   private setupDataChannel(channel: RTCDataChannel): void {
     this.channel = channel;
     channel.binaryType = "arraybuffer";
+    this.sender.attachChannel(channel);
     channel.onopen = () => {
       this.reportConnectionType();
+      this.beginNegotiation();
       if (this.fullReconnecting) {
-        // A fresh connection re-established mid-transfer: don't run the normal
-        // "connected" flush (which would re-send / advance the queue). Resume in
-        // place instead.
         this.endFullReconnect();
         this.onReconnected();
-        // Receiver side: ask the sender to continue from our last contiguous seq.
-        if (this.receiver.hasInProgress()) this.receiver.requestResume();
-        // Sender side: proactively resume from the last acked seq rather than
-        // waiting for the receiver's resume-request — otherwise a lost/absent
-        // request would hang the send forever. The receiver dedupes anything it
-        // already has; its resume-request can still fast-forward (onResumeRequest
-        // aborts this pump first).
-        if (this.activeSend) {
-          const s = this.activeSend;
-          s.aborter.abort();
-          s.aborter = new AbortController();
-          s.nextSeq = s.ackedSeq + 1;
-          void this.pumpSend();
-        }
+        this.sender.onChannelOpen();
+        void this.receiver.requestResume();
         return;
       }
       this.onConnected();
     };
-    // A channel close during either kind of reconnect is not a hard failure —
-    // the ICE grace window / full-reconnect loop decides the transfer's fate.
     channel.onclose = () => {
+      this.receiver.onChannelClosed();
       if (!this.reconnecting && !this.fullReconnecting) this.loseConnection("channel_closed");
     };
     channel.onmessage = (event) => this.onChannelMessage(event.data);
   }
 
-  // Intercepts resume/ack control messages (meant for the sender/receiver
-  // orchestration here) and forwards everything else to the FileReceiver.
   private onChannelMessage(data: string | ArrayBuffer): void {
     if (typeof data === "string") {
       let msg: DataChannelMessage;
       try {
         msg = JSON.parse(data) as DataChannelMessage;
       } catch {
-        return; // malformed control frame from the peer — ignore
+        if (this.mode === "v2") this.receiver.handleMessage(data);
+        return;
       }
-      if (!msg || typeof msg !== "object") return;
+      if (!msg || typeof msg !== "object" || typeof (msg as { type?: unknown }).type !== "string") return;
+      if (msg.type === "hello") {
+        this.handleHello(msg as HelloMessage);
+        return;
+      }
+      const v2 = isV2Message(msg);
+      if (this.mode === "pending") {
+        if (v2) this.finishNegotiation("v2", new Set(localCapabilities()));
+        else this.finishNegotiation("legacy");
+      }
+      if (v2) {
+        switch (msg.type) {
+          case "v2-entry-receipt":
+          case "v2-transfer-receipt":
+          case "v2-manifest-ack":
+          case "v2-chunk-ack":
+          case "v2-resume-request":
+          case "v2-transfer-reject":
+            this.sender.onMessage(msg);
+            return;
+          case "v2-transfer-cancel":
+            this.sender.onMessage(msg);
+            this.receiver.handleMessage(data);
+            return;
+          case "v2-transfer-start":
+          case "v2-manifest-part":
+          case "v2-entry-start":
+          case "v2-entry-chunk":
+          case "v2-entry-end":
+          case "v2-transfer-end":
+          case "v2-resume-response":
+            this.receiver.handleMessage(data);
+            return;
+          default:
+            return;
+        }
+      }
       switch (msg.type) {
         case "chunk-ack":
-          if (this.activeSend?.id === msg.id && Number.isInteger(msg.contiguousSeq)) {
-            this.activeSend.ackedSeq = msg.contiguousSeq;
-          }
-          return;
         case "resume-request":
-          if (typeof msg.id === "string" && Number.isInteger(msg.fromSeq) && msg.fromSeq >= 0) {
-            this.onResumeRequest(msg.id, msg.fromSeq);
-          }
+          this.sender.onMessage(msg);
           return;
-        case "resume-response":
-          return; // receiver side: sender agreed; nothing to do
+        case "manifest":
+        case "file-start":
+        case "chunk":
+        case "file-end":
+          this.receiver.handleMessage(data);
+          return;
+        default:
+          return;
       }
     }
     this.receiver.handleMessage(data);
@@ -781,7 +787,6 @@ export class PeerConnection {
   private async applySignal(payload: SignalPayload): Promise<void> {
     const pc = this.pc;
     if (!pc) return;
-
     try {
       if (payload.kind === "sdp") {
         await pc.setRemoteDescription(payload.description);
