@@ -20,7 +20,7 @@ async function main() {
   // directly instead of showing the setup screen.
   const app = await electron.launch({
     args: [join(desktopDir, "main.js")],
-    env: { ...process.env, OWLSEND_URL: "http://localhost:5173" },
+    env: { ...process.env, OWLSEND_URL: process.env.OWLSEND_URL || "http://localhost:5173" },
   });
   const destRoot = mkdtempSync(join(tmpdir(), "owlsend-native-"));
   const escapeName = `owlsend-escape-${process.pid}.txt`;

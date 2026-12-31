@@ -1,0 +1,268 @@
+name: CI
+
+# R1 gate: typecheck, build, unit tests, API integration against Postgres and
+# web E2E smoke (two Playwright contexts over real WebRTC). Runs on every PR and
+# on pushes to master. Android is intentionally excluded (frozen; its typecheck
+# fails pre-existing on missing jest types).
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  NODE_VERSION: "24"
+
+jobs:
+  quality:
+    name: Typecheck, build and unit tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: pnpm
+
+      - run: pnpm install --frozen-lockfile
+
+      - name: Generate Prisma client
+        run: pnpm --filter @owlsend/api exec prisma generate
+
+      - name: Typecheck (shared, signaling, api, web)
+        run: |
+          pnpm --filter @owlsend/shared typecheck
+          pnpm --filter @owlsend/signaling typecheck
+          pnpm --filter @owlsend/api typecheck
+          pnpm --filter @owlsend/web typecheck
+
+      - name: Build (signaling, api, web)
+        run: |
+          pnpm --filter @owlsend/signaling build
+          pnpm --filter @owlsend/api build
+          pnpm --filter @owlsend/web build
+
+      - name: Unit tests — signaling (secrets, trusted proxies, rate limits, rooms, payload validation)
+        run: pnpm --filter @owlsend/signaling test
+
+      - name: Unit tests — api (secrets, pairing claim secret, rate limiter)
+        run: pnpm --filter @owlsend/api test
+
+      - name: Unit tests — shared (CSPRNG room codes, E2EE)
+        run: |
+          pnpm --filter @owlsend/shared test:room-code
+          pnpm --filter @owlsend/shared test:e2e
+
+      - name: Security regressions — desktop path traversal (pathSafety)
+        run: pnpm --filter @owlsend/desktop test
+
+      - name: Security regressions — web preview allowlist (HTML-as-PDF, SVG)
+        run: pnpm --filter @owlsend/web test
+
+      - name: Security regressions — production fails closed on default secrets
+        run: |
+          set +e
+          NODE_ENV=production PORT=19080 JWT_SECRET=dev-insecure-secret-change-me INTERNAL_SECRET=0123456789abcdef0123456789abcdef01 \
+            node packages/signaling/dist/server.js > /tmp/signaling-secrets.log 2>&1
+          signaling_exit=$?
+          NODE_ENV=production PORT=19081 JWT_SECRET=0123456789abcdef0123456789abcdef01 INTERNAL_API_SECRET=dev-internal-secret \
+            node packages/api/dist/server.js > /tmp/api-secrets.log 2>&1
+          api_exit=$?
+          set -e
+          echo "signaling exit=$signaling_exit api exit=$api_exit"
+          test "$signaling_exit" -ne 0
+          test "$api_exit" -ne 0
+          grep -q "JWT_SECRET must not be a default" /tmp/signaling-secrets.log
+          grep -q "INTERNAL_API_SECRET must be set to a strong value" /tmp/api-secrets.log
+
+  api-integration:
+    name: API integration (Postgres)
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: owlsend
+          POSTGRES_PASSWORD: owlsend_ci_test_pass
+          POSTGRES_DB: owlsend
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U owlsend"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+    env:
+      DATABASE_URL: postgresql://owlsend:owlsend_ci_test_pass@127.0.0.1:5432/owlsend?schema=public
+      JWT_SECRET: ci-test-jwt-secret-0123456789abcdef0123456789abcdef
+      INTERNAL_API_SECRET: ci-test-internal-secret-0123456789abcdef0123456789abcdef
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: pnpm
+
+      - run: pnpm install --frozen-lockfile
+
+      - name: Prisma generate + migrate
+        run: |
+          pnpm --filter @owlsend/api exec prisma generate
+          pnpm --filter @owlsend/api exec prisma migrate deploy
+
+      - name: Build API
+        run: pnpm --filter @owlsend/api build
+
+      - name: Pairing, TURN and security regression e2e
+        run: |
+          set -euo pipefail
+          export NODE_ENV=production
+          export WEB_ORIGIN=http://127.0.0.1:5173
+
+          # 18082: short pairing TTL for pairing.mjs
+          PORT=18082 PAIRING_TTL_MS=2000 node packages/api/dist/server.js > /tmp/api-pairing.log 2>&1 &
+          # 18083: TURN credentials enabled for turn.mjs
+          PORT=18083 TURN_SECRET=testsecret TURN_URLS="turn:example.com:3478?transport=udp,turn:example.com:3478?transport=tcp" \
+            node packages/api/dist/server.js > /tmp/api-turn.log 2>&1 &
+          # 18084: clean rate-limit state for security.mjs
+          PORT=18084 node packages/api/dist/server.js > /tmp/api-security.log 2>&1 &
+
+          for port in 18082 18083 18084; do
+            for i in $(seq 1 30); do
+              if curl -fsS "http://127.0.0.1:${port}/health" >/dev/null 2>&1; then break; fi
+              sleep 1
+            done
+            curl -fsS "http://127.0.0.1:${port}/health" >/dev/null
+          done
+
+          # pairing.mjs logs in as alice@example.com / hunter2pass.
+          curl -sS -X POST http://127.0.0.1:18082/auth/signup \
+            -H 'content-type: application/json' \
+            -d '{"displayName":"Alice","email":"alice@example.com","password":"hunter2pass"}' >/dev/null || true
+
+          echo "=== pairing.mjs ==="
+          PAIR_API=http://127.0.0.1:18082 node packages/api/e2e/pairing.mjs
+          echo "=== turn.mjs ==="
+          TURN_API=http://127.0.0.1:18083 TURN_SECRET=testsecret node packages/api/e2e/turn.mjs
+          echo "=== security.mjs ==="
+          SEC_API=http://127.0.0.1:18084 node packages/api/e2e/security.mjs
+
+  web-e2e:
+    name: Web E2E (Playwright + WebRTC)
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: owlsend
+          POSTGRES_PASSWORD: owlsend_ci_test_pass
+          POSTGRES_DB: owlsend
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U owlsend"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+    env:
+      DATABASE_URL: postgresql://owlsend:owlsend_ci_test_pass@127.0.0.1:5432/owlsend?schema=public
+      JWT_SECRET: ci-test-jwt-secret-0123456789abcdef0123456789abcdef
+      INTERNAL_API_SECRET: ci-test-internal-secret-0123456789abcdef0123456789abcdef
+      # Signaling reads INTERNAL_SECRET; it must match the API's INTERNAL_API_SECRET.
+      INTERNAL_SECRET: ci-test-internal-secret-0123456789abcdef0123456789abcdef
+      WEB: http://127.0.0.1:15173
+      API: http://127.0.0.1:18081
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: pnpm
+
+      - run: pnpm install --frozen-lockfile
+
+      - name: Install Playwright Chromium
+        run: pnpm exec playwright install --with-deps chromium
+
+      - name: Prisma generate + migrate
+        run: |
+          pnpm --filter @owlsend/api exec prisma generate
+          pnpm --filter @owlsend/api exec prisma migrate deploy
+
+      - name: Build API and signaling
+        run: |
+          pnpm --filter @owlsend/api build
+          pnpm --filter @owlsend/signaling build
+
+      - name: Start stack and run web E2E smoke
+        run: |
+          set -euo pipefail
+          export NODE_ENV=production
+          export WEB_ORIGIN=http://127.0.0.1:15173
+          export ALLOWED_ORIGINS=http://127.0.0.1:15173
+          export VITE_API_URL=http://127.0.0.1:18081
+          export VITE_SIGNALING_URL=ws://127.0.0.1:18080
+          cleanup() {
+            status=$?
+            if [ "$status" -ne 0 ]; then
+              echo "----- api.log -----"; tail -80 /tmp/api.log || true
+              echo "----- signaling.log -----"; tail -80 /tmp/signaling.log || true
+              echo "----- web.log -----"; tail -80 /tmp/web.log || true
+            fi
+            kill $(jobs -p) 2>/dev/null || true
+          }
+          trap cleanup EXIT
+
+          PORT=18081 node packages/api/dist/server.js > /tmp/api.log 2>&1 &
+          PORT=18080 API_INTERNAL_URL=http://127.0.0.1:18081 node packages/signaling/dist/server.js > /tmp/signaling.log 2>&1 &
+          # Vite dev server: exposes the dev-only __peer hooks used by reconnect-resume.mjs.
+          # NODE_ENV must be development here (the step exports production for the servers).
+          NODE_ENV=development pnpm --filter @owlsend/web exec vite --host 127.0.0.1 --port 15173 --strictPort > /tmp/web.log 2>&1 &
+
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:18081/health >/dev/null 2>&1; then break; fi
+            sleep 1
+          done
+          curl -fsS http://127.0.0.1:18081/health >/dev/null
+          for i in $(seq 1 30); do
+            if (echo > /dev/tcp/127.0.0.1/18080) 2>/dev/null; then break; fi
+            sleep 1
+          done
+          (echo > /dev/tcp/127.0.0.1/18080)
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:15173/ >/dev/null 2>&1; then break; fi
+            sleep 1
+          done
+          curl -fsS http://127.0.0.1:15173/ >/dev/null
+
+          curl -sS -X POST http://127.0.0.1:18081/auth/signup -H 'content-type: application/json' \
+            -d '{"displayName":"Alice","email":"alice@example.com","password":"hunter2pass"}' >/dev/null
+          curl -sS -X POST http://127.0.0.1:18081/auth/signup -H 'content-type: application/json' \
+            -d '{"displayName":"Bob","email":"bob2@example.com","password":"bobpass1234"}' >/dev/null
+
+          for script in e2ee-transfer folder-transfer reconnect-resume pairing-ui self-send contact-transfer burn-after-read multi-send; do
+            echo "===== ${script}.mjs ====="
+            node "packages/web/e2e/${script}.mjs"
+          done

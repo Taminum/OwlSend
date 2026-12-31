@@ -61,7 +61,9 @@ export async function registerTransferRoutes(app: FastifyInstance): Promise<void
     let recipientUserId: string | null = null;
     if (body.recipientUserId) {
       if (body.recipientUserId === me) {
-        recipientUserId = me;
+        // Self-send history has no counterpart: store null so clients that still
+        // send their own id get the same row as the web client (counterpart null).
+        recipientUserId = null;
       } else {
         const [target, outgoing, incoming] = await Promise.all([
           prisma.user.findUnique({ where: { id: body.recipientUserId }, select: { id: true } }),
