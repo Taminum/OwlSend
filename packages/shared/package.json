@@ -7,10 +7,12 @@
   "types": "./src/index.ts",
   "scripts": {
     "typecheck": "tsc --noEmit",
+    "test": "node --import tsx --test test/sha256.test.ts test/pathSafety.test.ts test/transferCore.test.ts test/cryptoV2.test.ts",
     "test:e2e": "node --experimental-strip-types e2e/e2ee.spec.ts",
     "test:room-code": "node --experimental-strip-types --test e2e/roomCode.spec.ts"
   },
   "devDependencies": {
+    "tsx": "^4.19.2",
     "typescript": "^5.6.3"
   }
 }
