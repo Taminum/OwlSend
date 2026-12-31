@@ -22,6 +22,13 @@ import {
 } from "./fileTransfer";
 import { getIceServers, primeIceServers } from "./iceConfig";
 
+// Spike/e2e test hook: lets tests wait for the async TURN credential fetch
+// before creating a peer connection (the production flow primes it in the
+// background and tolerates STUN-only until it resolves).
+if (typeof window !== "undefined" && (import.meta.env.DEV || window.owlsend?.__tauriSpike)) {
+  (window as unknown as { __owlsendPrimeIce?: typeof primeIceServers }).__owlsendPrimeIce = primeIceServers;
+}
+
 // Same-origin in production (Caddy proxies /ws); wss:// vs ws:// follows the
 // page protocol, so the prebuilt image needs no domain baked in. Overridden by
 // VITE_SIGNALING_URL (dev compose); `vite dev` uses the local signaling port.
@@ -193,6 +200,8 @@ export class PeerConnection {
         not_enough_space: "Not enough local storage space to receive this file.",
         passphrase_required: "This transfer is encrypted — enter the sender's passphrase to receive it.",
         bad_passphrase: "Incorrect passphrase.",
+        save_cancelled: "Save cancelled — the transfer was not saved.",
+        native_write_failed: "Failed to save the received file to disk.",
       };
       this.onError(messages[reason] ?? "Failed to save the received file to disk.");
     };
@@ -647,7 +656,14 @@ export class PeerConnection {
     this.channel = null;
     this.pendingSignals = [];
 
-    const pc = new RTCPeerConnection({ iceServers: getIceServers() });
+    // Spike/e2e test hook: force relay-only ICE to exercise TURN locally.
+    const forceRelay =
+      typeof window !== "undefined" &&
+      Boolean((window as unknown as { __owlsendForceRelay?: boolean }).__owlsendForceRelay);
+    const pc = new RTCPeerConnection({
+      iceServers: getIceServers(),
+      iceTransportPolicy: forceRelay ? "relay" : "all",
+    });
     this.pc = pc;
     this.initiator = initiator;
 

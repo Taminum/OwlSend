@@ -64,7 +64,8 @@ export interface IncomingFile {
   name: string;
   size: number;
   mimeType: string;
-  blob: Blob;
+  blob?: Blob;
+  savedPath?: string;
 }
 
 // --- Folder types ---
@@ -104,10 +105,20 @@ export interface AutoSaveConfig {
 }
 interface OwlSendNative {
   isDesktop: boolean;
+  __tauriSpike?: boolean;
   pickSaveDir: () => Promise<string | null>;
-  // Destination root is the directory picked via pickSaveDir() in the main
+  // Destination root is the directory picked via pickSaveDir() in the native
   // process; the renderer only supplies the relative path and bytes.
   writeFolderFile: (arg: { relativePath: string; bytes: Uint8Array }) => Promise<boolean>;
+  pickFolder?: () => Promise<{ folderName: string; entries: FolderEntry[] } | null>;
+  pickFiles?: () => Promise<File[] | null>;
+  streamSave?: {
+    begin: (name: string) => Promise<{ handle: number; path: string; name: string; size: number } | null>;
+    write: (handle: number, bytes: Uint8Array) => Promise<number>;
+    finish: (handle: number) => Promise<{ handle: number; path: string; name: string; size: number }>;
+    abort: (handle: number) => Promise<void>;
+  };
+  notify?: (title: string, body: string) => Promise<void>;
   // This machine's name, used as the default label when pairing.
   deviceName?: () => Promise<{ name: string; platform: string }>;
   // Auto-save (desktop-local config). The directory is chosen only through the
@@ -319,6 +330,10 @@ interface InProgressFile {
   // that serializes writes so they complete in order and finishFile can await
   // them all. Absent means the in-memory path is used.
   writer?: Promise<OpfsWriter>;
+  // Native streaming path (Tauri): chunks are written straight to a user-chosen
+  // file handle; nothing is accumulated in memory.
+  streamInit?: Promise<void>;
+  stream?: { handle: number; path: string };
   writeChain: Promise<void>;
   failed: boolean;
   // Highest seq received with no gap before it — what's safe to resume from.
@@ -414,6 +429,10 @@ export class FileReceiver {
       if (!file.failed) {
         file.failed = true;
         void file.writer?.then((w) => w.abort()).catch(() => {});
+        if (file.stream && window.owlsend?.streamSave) {
+          void window.owlsend.streamSave.abort(file.stream.handle).catch(() => {});
+          file.stream = undefined;
+        }
         this.onError(id, reason);
       }
     }
@@ -513,9 +532,27 @@ export class FileReceiver {
               });
           }
         }
-        // Folders stay in memory (typically many small files); OPFS backs single
-        // large files, where the growing in-memory array was the OOM risk.
-        if (!isFolderFile && shouldUseOpfs()) {
+        // Native desktop (Tauri): stream straight to disk through a bounded
+        // write handle instead of buffering the file in the renderer.
+        const streamSave = !isFolderFile ? window.owlsend?.streamSave : undefined;
+        if (streamSave) {
+          rec.streamInit = streamSave.begin(message.name).then((res) => {
+            if (!res) {
+              rec.failed = true;
+              this.onError(message.id, "save_cancelled");
+              throw new Error("save_cancelled");
+            }
+            if (rec.failed) {
+              void streamSave.abort(res.handle).catch(() => {});
+              throw new Error("save_cancelled");
+            }
+            rec.stream = { handle: res.handle, path: res.path };
+          });
+          // Don't leave the rejection unhandled if no chunk ever chains.
+          rec.streamInit.catch(() => {});
+        } else if (!isFolderFile && shouldUseOpfs()) {
+          // Folders stay in memory (typically many small files); OPFS backs single
+          // large files, where the growing in-memory array was the OOM risk.
           rec.writer = OpfsWriter.create(message.id, message.size).catch((err) => {
             rec.failed = true;
             this.onError(
@@ -569,9 +606,10 @@ export class FileReceiver {
       this.onSendControl({ type: "chunk-ack", id: fileId, contiguousSeq: file.contiguousSeq });
     }
 
-    // Encryption and OPFS are both async, so they share the ordered write chain
-    // (finishFile awaits it). Plain in-memory receives stay a synchronous push.
-    if (file.crypto || file.writer) {
+    // Encryption, OPFS and native streaming are all async, so they share the
+    // ordered write chain (finishFile awaits it). Plain in-memory receives stay
+    // a synchronous push.
+    if (file.crypto || file.writer || file.streamInit) {
       file.writeChain = file.writeChain
         .then(() => this.processChunk(file, fileId, seq, data))
         .catch((err) => {
@@ -582,8 +620,16 @@ export class FileReceiver {
                 ? "not_enough_space"
                 : (err as Error)?.message === "bad_passphrase"
                   ? "bad_passphrase"
-                  : "opfs_write_failed";
+                  : (err as Error)?.message === "save_cancelled"
+                    ? "save_cancelled"
+                    : file.streamInit
+                      ? "native_write_failed"
+                      : "opfs_write_failed";
             this.onError(fileId, reason);
+          }
+          if (file.stream && window.owlsend?.streamSave) {
+            void window.owlsend.streamSave.abort(file.stream.handle).catch(() => {});
+            file.stream = undefined;
           }
           throw err;
         });
@@ -618,6 +664,14 @@ export class FileReceiver {
         throw new Error("bad_passphrase");
       }
     }
+    if (file.streamInit) {
+      await file.streamInit;
+      const stream = file.stream;
+      if (!stream) throw new Error("save_cancelled");
+      const bytes = plain instanceof Uint8Array ? plain : new Uint8Array(plain);
+      await window.owlsend!.streamSave!.write(stream.handle, bytes);
+      return;
+    }
     if (file.writer) {
       const w = await file.writer;
       await w.writeChunk(seq, plain);
@@ -631,9 +685,9 @@ export class FileReceiver {
     if (!file) return;
     this.files.delete(id);
 
-    // Encrypted and/or OPFS receives finished writing asynchronously; wait for
-    // the chain (and decrypted name) before assembling the result.
-    if (file.crypto || file.writer) {
+    // Encrypted, OPFS and native-streamed receives finish writing asynchronously;
+    // wait for the chain (and decrypted name) before assembling the result.
+    if (file.crypto || file.writer || file.streamInit) {
       void this.finishAsyncFile(id, file);
       return;
     }
@@ -646,6 +700,19 @@ export class FileReceiver {
       await file.writeChain;
       await file.nameReady;
       if (file.failed) return; // a chunk failed (e.g. wrong passphrase)
+      if (file.streamInit) {
+        const stream = file.stream;
+        if (!stream) return;
+        const res = await window.owlsend!.streamSave!.finish(stream.handle);
+        this.deliverFile({
+          id,
+          name: file.name,
+          size: file.size,
+          mimeType: file.mimeType,
+          savedPath: res.path,
+        });
+        return;
+      }
       let blob: Blob;
       if (file.writer) {
         const writer = await file.writer;
@@ -657,20 +724,28 @@ export class FileReceiver {
       }
       this.deliverBlob(id, file, blob);
     } catch {
-      if (!file.failed) this.onError(id, "opfs_write_failed");
+      if (!file.failed) this.onError(id, file.streamInit ? "native_write_failed" : "opfs_write_failed");
     }
   }
 
   // Hand a finished file to the folder aggregator or straight to the caller.
   private deliverBlob(id: string, file: InProgressFile, blob: Blob): void {
-    if (this.folder && this.folder.entryById.has(id)) {
-      this.folder.blobs.set(id, blob);
+    this.deliverFile({ id, name: file.name, size: file.size, mimeType: file.mimeType, blob });
+  }
+
+  private deliverFile(result: IncomingFile): void {
+    if (this.folder && this.folder.entryById.has(result.id)) {
+      if (!result.blob) {
+        this.onError(result.id, "native_write_failed");
+        return;
+      }
+      this.folder.blobs.set(result.id, result.blob);
       this.folder.filesDone += 1;
       this.emitFolderProgress();
       if (this.folder.filesDone >= this.folder.totalFiles) this.finishFolder();
       return;
     }
-    this.onFile({ id, name: file.name, size: file.size, mimeType: file.mimeType, blob });
+    this.onFile(result);
   }
 
   private emitFolderProgress(): void {

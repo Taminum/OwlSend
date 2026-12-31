@@ -165,6 +165,19 @@ export function PresenceProvider({ children, onTransferComplete }: Props) {
   );
   const folderHistoryName = (name: string, count: number) => `${name}/ (${count} files)`;
 
+  // Coalesce per-chunk progress renders to ~15 Hz (visible windows otherwise
+  // become frame-bound around 4 MiB/s); the final value is always flushed.
+  const lastProgressUiRef = useRef<Map<string, number>>(new Map());
+  const shouldUpdateProgress = useCallback((id: string, done: boolean) => {
+    const now = performance.now();
+    const last = lastProgressUiRef.current.get(id) ?? 0;
+    if (done || now - last >= 66) {
+      lastProgressUiRef.current.set(id, now);
+      return true;
+    }
+    return false;
+  }, []);
+
   const upsertTransfer = useCallback((id: string, update: Partial<Transfer> & Pick<Transfer, "id">) => {
     setTransfers((prev) => {
       const existing = prev.find((t) => t.id === id);
@@ -338,7 +351,7 @@ export function PresenceProvider({ children, onTransferComplete }: Props) {
       upsertTransfer(id, { id, name, size, direction: "send", transferred: 0 });
     };
     peer.onSendProgress = ({ id, sent, total }) => {
-      upsertTransfer(id, { id, transferred: sent });
+      if (shouldUpdateProgress(id, sent >= total)) upsertTransfer(id, { id, transferred: sent });
       if (sent >= total) {
         activeSendsRef.current.delete(id);
         completeRef.current?.({
@@ -352,33 +365,51 @@ export function PresenceProvider({ children, onTransferComplete }: Props) {
         sentNamesRef.current.delete(id);
       }
     };
-    peer.onReceiveProgress = ({ id, received, total }) =>
-      upsertTransfer(id, { id, transferred: received, size: total, direction: "receive" });
+    peer.onReceiveProgress = ({ id, received, total }) => {
+      if (shouldUpdateProgress(id, received >= total)) {
+        upsertTransfer(id, { id, transferred: received, size: total, direction: "receive" });
+      }
+    };
     peer.onIncomingFile = (file) => {
-      const url = trackObjectUrl(file.blob);
-      upsertTransfer(file.id, {
-        id: file.id,
-        name: file.name,
-        size: file.size,
-        direction: "receive",
-        transferred: file.size,
-        url,
-        mimeType: file.mimeType,
-      });
-      // Desktop auto-save: this is the contact (presence) path, so it's eligible.
-      // The main process decides whether it's actually on; a native notification
-      // is shown there. We record the path so the UI can offer "Show in folder".
-      const native = typeof window !== "undefined" ? window.owlsend : undefined;
-      if (native?.isDesktop && native.autoSaveFile) {
-        void (async () => {
-          try {
-            const bytes = new Uint8Array(await file.blob.arrayBuffer());
-            const res = await native.autoSaveFile!({ name: file.name, bytes });
-            if (res.saved && res.path) upsertTransfer(file.id, { id: file.id, savedPath: res.path });
-          } catch {
-            /* fall back to the in-app Save button */
-          }
-        })();
+      if (file.savedPath) {
+        // Streamed straight to disk by the native shell (Tauri spike): nothing
+        // to buffer or auto-save again, the file is already at savedPath.
+        upsertTransfer(file.id, {
+          id: file.id,
+          name: file.name,
+          size: file.size,
+          direction: "receive",
+          transferred: file.size,
+          savedPath: file.savedPath,
+          mimeType: file.mimeType,
+        });
+      } else {
+        const url = trackObjectUrl(file.blob!);
+        upsertTransfer(file.id, {
+          id: file.id,
+          name: file.name,
+          size: file.size,
+          direction: "receive",
+          transferred: file.size,
+          url,
+          mimeType: file.mimeType,
+        });
+        // Desktop auto-save: this is the contact (presence) path, so it's eligible.
+        // The main process decides whether it's actually on; a native notification
+        // is shown there. We record the path so the UI can offer "Show in folder".
+        const native = typeof window !== "undefined" ? window.owlsend : undefined;
+        if (native?.isDesktop && native.autoSaveFile) {
+          void (async () => {
+            try {
+              const bytes = new Uint8Array(await file.blob!.arrayBuffer());
+              const res = await native.autoSaveFile!({ name: file.name, bytes });
+              if (res.saved && res.path) upsertTransfer(file.id, { id: file.id, savedPath: res.path });
+            } catch {
+              /* fall back to the in-app Save button */
+            }
+          })();
+        }
+      }
       }
       completeRef.current?.({
         id: file.id,
@@ -412,14 +443,16 @@ export function PresenceProvider({ children, onTransferComplete }: Props) {
     };
     peer.onFolderProgress = (p, direction) => {
       const done = p.filesDone >= p.totalFiles;
-      upsertFolder(p.folderId, {
-        folderId: p.folderId,
-        filesDone: p.filesDone,
-        bytesTransferred: p.bytesTransferred,
-        totalFiles: p.totalFiles,
-        totalBytes: p.totalBytes,
-        done,
-      });
+      if (shouldUpdateProgress(p.folderId, done)) {
+        upsertFolder(p.folderId, {
+          folderId: p.folderId,
+          filesDone: p.filesDone,
+          bytesTransferred: p.bytesTransferred,
+          totalFiles: p.totalFiles,
+          totalBytes: p.totalBytes,
+          done,
+        });
+      }
       if (direction === "send" && done && activeFolderRef.current?.folderId === p.folderId) {
         const meta = activeFolderRef.current;
         activeFolderRef.current = null;

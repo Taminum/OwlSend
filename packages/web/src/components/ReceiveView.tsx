@@ -196,6 +196,15 @@ export function ReceiveView({ onComplete }: { onComplete?: (t: CompletedTransfer
                     </span>
                     <span className="file-sub">{done ? formatBytes(t.size) : `${pct}%`}</span>
                   </span>
+                  {done && t.savedPath && (
+                    <button
+                      className="btn btn-primary btn-sm"
+                      onClick={() => void window.owlsend?.showInFolder?.(t.savedPath!)}
+                      title={t.savedPath}
+                    >
+                      <ReceiveIcon size={14} /> Show in folder
+                    </button>
+                  )}
                   {done && t.url && (
                     <a
                       className="file-action"
