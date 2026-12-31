@@ -57,6 +57,7 @@ struct AutoSaveConfig {
 
 struct StateInner {
     roots: HashMap<u64, PathBuf>,
+    last_save_root: Option<PathBuf>,
     writes: HashMap<u64, WriteHandle>,
     reads: HashMap<u64, ReadHandle>,
     saved_paths: HashSet<PathBuf>,
@@ -115,7 +116,6 @@ struct AutoSavePatch {
 struct AutoSaveFileArg {
     name: String,
     bytes: Vec<u8>,
-    from_contact: bool,
 }
 
 #[derive(Deserialize)]
@@ -130,7 +130,6 @@ struct AutoSaveFolderFile {
 struct AutoSaveFolderArg {
     folder_name: String,
     files: Vec<AutoSaveFolderFile>,
-    from_contact: bool,
 }
 
 #[derive(Serialize)]
@@ -655,6 +654,7 @@ async fn pick_save_dir(app: AppHandle, state: State<'_, AppState>) -> Result<Opt
     let mut inner = state.0.lock().map_err(|_| "state unavailable".to_string())?;
     let id = inner.next_id;
     inner.next_id += 1;
+    inner.last_save_root = Some(canon.clone());
     inner.roots.insert(id, canon);
     Ok(Some(format!("root:{id}")))
 }
@@ -662,24 +662,20 @@ async fn pick_save_dir(app: AppHandle, state: State<'_, AppState>) -> Result<Opt
 #[tauri::command]
 async fn write_folder_file(
     state: State<'_, AppState>,
-    root: String,
     relative_path: String,
     bytes: Vec<u8>,
 ) -> Result<(), String> {
     if bytes.len() > MAX_FOLDER_WRITE {
         return Err("file too large for folder write".to_string());
     }
-    let id: u64 = root
-        .strip_prefix("root:")
-        .and_then(|s| s.parse().ok())
-        .ok_or_else(|| "invalid root handle".to_string())?;
+    // Destination root comes from the native dialog choice in pick_save_dir,
+    // never from the renderer; the renderer only supplies relativePath + bytes.
     let root_path = {
         let inner = state.0.lock().map_err(|_| "state unavailable".to_string())?;
         inner
-            .roots
-            .get(&id)
-            .cloned()
-            .ok_or_else(|| "unknown root handle".to_string())?
+            .last_save_root
+            .clone()
+            .ok_or_else(|| "no destination".to_string())?
     };
     let target = resolve_within(&root_path, &relative_path)?;
     if let Some(parent) = target.parent() {
@@ -788,7 +784,7 @@ async fn read_chunk(
 }
 
 #[tauri::command]
-async fn reveal_path(app: AppHandle, state: State<'_, AppState>, token: String) -> Result<(), String> {
+async fn reveal_path(app: AppHandle, state: State<'_, AppState>, token: String) -> Result<bool, String> {
     let path = if let Some(id) = token.strip_prefix("root:").and_then(|s| s.parse::<u64>().ok()) {
         let inner = state.0.lock().map_err(|_| "state unavailable".to_string())?;
         inner
@@ -820,7 +816,7 @@ async fn reveal_path(app: AppHandle, state: State<'_, AppState>, token: String) 
             .reveal_item_in_dir(&path)
             .map_err(|e| format!("reveal failed: {e}"))?;
     }
-    Ok(())
+    Ok(true)
 }
 
 #[tauri::command]
@@ -876,7 +872,7 @@ async fn auto_save_save_file(
         let inner = state.0.lock().map_err(|_| "state unavailable".to_string())?;
         (inner.auto_save.enabled, PathBuf::from(&inner.auto_save.dir))
     };
-    if !enabled || !arg.from_contact {
+    if !enabled {
         return Ok(AutoSaveResult {
             saved: false,
             path: None,
@@ -918,7 +914,7 @@ async fn auto_save_save_folder(
         let inner = state.0.lock().map_err(|_| "state unavailable".to_string())?;
         (inner.auto_save.enabled, PathBuf::from(&inner.auto_save.dir))
     };
-    if !enabled || !arg.from_contact {
+    if !enabled {
         return Ok(AutoSaveResult {
             saved: false,
             path: None,
@@ -1211,6 +1207,7 @@ fn run() {
             );
             app.manage(AppState(Mutex::new(StateInner {
                 roots: HashMap::new(),
+                last_save_root: None,
                 writes: HashMap::new(),
                 reads: HashMap::new(),
                 saved_paths: HashSet::new(),

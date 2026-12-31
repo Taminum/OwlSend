@@ -208,9 +208,8 @@
       };
     },
     pickSaveDir: () => invoke("pick_save_dir"),
-    writeFolderFile: async ({ destRoot, relativePath, bytes }) => {
+    writeFolderFile: async ({ relativePath, bytes }) => {
       await invoke("write_folder_file", {
-        root: destRoot,
         relativePath,
         bytes: Array.from(bytes),
       });
@@ -226,7 +225,6 @@
         arg: {
           name: String(arg.name || "file"),
           bytes: Array.from(arg.bytes),
-          fromContact: Boolean(arg.fromContact),
         },
       }),
     autoSaveFolder: (arg) =>
@@ -237,7 +235,6 @@
             relativePath: String(f.relativePath),
             bytes: Array.from(f.bytes),
           })),
-          fromContact: Boolean(arg.fromContact),
         },
       }),
     notify: (title, body) => invoke("notify", { title: String(title), body: String(body) }),
