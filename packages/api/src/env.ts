@@ -11,7 +11,7 @@ const schema = z.object({
   // Local dev default matches docker-compose.yml. Override in production.
   DATABASE_URL: z
     .string()
-    .default("postgresql://p2p:p2p@localhost:5432/p2p?schema=public"),
+    .default("postgresql://owlsend:owlsend@localhost:5432/owlsend?schema=public"),
   JWT_SECRET: z.string().default("dev-insecure-secret-change-me"),
   // Web app origin, for CORS with credentials (cookies).
   WEB_ORIGIN: z.string().default("http://localhost:5173"),

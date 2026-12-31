@@ -6,7 +6,7 @@
 // visible across tabs and carry a freshness timestamp: a crashed transfer's
 // record goes stale (no more heartbeats) while a live one keeps getting touched.
 
-const DB_NAME = "rivulet-transfers";
+const DB_NAME = "owlsend-transfers";
 const STORE = "transfers";
 const DB_VERSION = 1;
 

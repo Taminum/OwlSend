@@ -48,14 +48,14 @@ jobs:
         working-directory: packages/android
         run: |
           if [ ! -d android ]; then
-            npx --yes @react-native-community/cli@15 init RivuletSend \
+            npx --yes @react-native-community/cli@15 init OwlSend \
               --version 0.75.4 --directory /tmp/rs-native --skip-install --pm npm
             cp -r /tmp/rs-native/android ./android
           fi
 
       # No gradle-path patching needed: @react-native/gradle-plugin, codegen,
       # react-native and the community CLI are declared as direct deps of
-      # @p2p/android, so pnpm symlinks them into packages/android/node_modules and
+      # @owlsend/android, so pnpm symlinks them into packages/android/node_modules and
       # the RN template's default ../node_modules paths resolve as-is.
 
       # react-native-webrtc requires minSdk 24; the RN template defaults to 23.
@@ -87,6 +87,6 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: rivuletsend-apk
+          name: owlsend-apk
           path: packages/android/android/app/build/outputs/apk/release/app-release.apk
           if-no-files-found: error

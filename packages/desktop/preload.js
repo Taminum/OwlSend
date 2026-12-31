@@ -1,8 +1,8 @@
 // Exposes a small, safe native API to the web app's renderer. The web detects
-// window.rivulet to unlock native folder handling; everything else is unchanged.
+// window.owlsend to unlock native folder handling; everything else is unchanged.
 const { contextBridge, ipcRenderer } = require("electron");
 
-contextBridge.exposeInMainWorld("rivulet", {
+contextBridge.exposeInMainWorld("owlsend", {
   isDesktop: true,
   pickSaveDir: () => ipcRenderer.invoke("pick-save-dir"),
   writeFolderFile: (arg) => ipcRenderer.invoke("write-folder-file", arg),

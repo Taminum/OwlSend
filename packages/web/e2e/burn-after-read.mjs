@@ -8,7 +8,7 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 
 const WEB = process.env.WEB || "http://localhost:5199";
-const dir = mkdtempSync(join(tmpdir(), "rivulet-burn-"));
+const dir = mkdtempSync(join(tmpdir(), "owlsend-burn-"));
 const file = join(dir, "secret.bin");
 writeFileSync(file, Buffer.alloc(64 * 1024, 7));
 

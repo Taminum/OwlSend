@@ -1,4 +1,4 @@
-# RivuletSend
+# OwlSend
 
 Send files directly between two browsers over an encrypted WebRTC data channel.
 Files never touch a server in direct P2P mode — the signaling server only helps
@@ -88,10 +88,10 @@ Notes:
 On a fresh Debian/Ubuntu VPS with a domain pointed at it:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/Taminum/RivuletSend/master/deploy/install.sh | sudo bash -s -- --domain send.example.com --email you@example.com
+curl -fsSL https://raw.githubusercontent.com/Taminum/OwlSend/master/deploy/install.sh | sudo bash -s -- --domain send.example.com --email you@example.com
 ```
 
-That installs Docker if it's missing, clones the repo to `/opt/rivuletsend`,
+That installs Docker if it's missing, clones the repo to `/opt/owlsend`,
 generates the secrets, and starts the stack behind Caddy with automatic HTTPS —
 **including a TURN relay**, so transfers also work for peers behind symmetric
 NAT (mobile networks, corporate wifi), where a direct connection is impossible.
@@ -123,7 +123,7 @@ media.
 Manage it afterwards:
 
 ```bash
-cd /opt/rivuletsend && docker compose -f docker-compose.prod.yml logs -f
+cd /opt/owlsend && docker compose -f docker-compose.prod.yml logs -f
 ```
 
 ## Sending folders
@@ -146,14 +146,14 @@ unmodified, plus native folder handling.
 
 ```bash
 # with the web app running (dev on :5173 or Docker), from the repo root:
-pnpm --filter @p2p/desktop start          # loads http://localhost:5173
+pnpm --filter @owlsend/desktop start          # loads http://localhost:5173
 # point at another instance:
-RIVULET_URL=https://your-host pnpm --filter @p2p/desktop start
+OWLSEND_URL=https://your-host pnpm --filter @owlsend/desktop start
 ```
 
-The renderer detects the shell via `window.rivulet` and unlocks native folder
+The renderer detects the shell via `window.owlsend` and unlocks native folder
 save (`fs`-backed) on receive. Packaging a Windows installer:
-`pnpm --filter @p2p/desktop dist` (electron-builder → NSIS). Unsigned installers
+`pnpm --filter @owlsend/desktop dist` (electron-builder → NSIS). Unsigned installers
 trigger a SmartScreen warning — code signing is a later step.
 
 ## Production build
@@ -161,8 +161,8 @@ trigger a SmartScreen warning — code signing is a later step.
 ```bash
 pnpm build           # builds every package
 # or individually:
-pnpm --filter @p2p/web build         # static site → packages/web/dist
-pnpm --filter @p2p/signaling build   # bundled server → packages/signaling/dist/server.js
+pnpm --filter @owlsend/web build         # static site → packages/web/dist
+pnpm --filter @owlsend/signaling build   # bundled server → packages/signaling/dist/server.js
 ```
 
 ## Configuration (web)
@@ -212,8 +212,8 @@ hosting providers.
 
   ```bash
   # build context is the repo root
-  docker build -f packages/signaling/Dockerfile -t p2p-signaling .
-  docker run -p 8080:8080 p2p-signaling
+  docker build -f packages/signaling/Dockerfile -t owlsend-signaling .
+  docker run -p 8080:8080 owlsend-signaling
   ```
 
 - **TURN** (for the fraction of users behind symmetric NATs where direct P2P

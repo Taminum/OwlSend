@@ -1,6 +1,6 @@
-# @p2p/android — RivuletSend Android app
+# @owlsend/android — OwlSend Android app
 
-React Native (bare) app. Reuses `@p2p/shared` (the protocol) directly, same as
+React Native (bare) app. Reuses `@owlsend/shared` (the protocol) directly, same as
 `web` and `desktop`. The web UI is **not** reused — RN screens are native.
 
 ## Status: Step 1 — WebRTC probe
@@ -28,9 +28,9 @@ same once:
 
 ```bash
 # from the repo root, one-time, to work on the app locally:
-npx @react-native-community/cli@15 init RivuletSend --version 0.75.4 --directory /tmp/rs-native --skip-install
+npx @react-native-community/cli@15 init OwlSend --version 0.75.4 --directory /tmp/rs-native --skip-install
 cp -r /tmp/rs-native/android packages/android/android
-# then: pnpm install, and `pnpm --filter @p2p/android android` with a device attached
+# then: pnpm install, and `pnpm --filter @owlsend/android android` with a device attached
 ```
 
 ## Testing (real device — required)

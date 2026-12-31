@@ -1,5 +1,5 @@
 {
-  "name": "@p2p/api",
+  "name": "@owlsend/api",
   "version": "0.0.0",
   "private": true,
   "type": "module",

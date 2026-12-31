@@ -19,10 +19,10 @@ async function main() {
     if (!ok) failures++;
   };
 
-  const userData = mkdtempSync(join(tmpdir(), "rivulet-autostart-"));
+  const userData = mkdtempSync(join(tmpdir(), "owlsend-autostart-"));
   const app = await electron.launch({
     args: [join(desktopDir, "main.js"), `--user-data-dir=${userData}`, "--hidden"],
-    env: { ...process.env, RIVULET_URL: "about:blank" },
+    env: { ...process.env, OWLSEND_URL: "about:blank" },
   });
 
   try {

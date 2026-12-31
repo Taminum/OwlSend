@@ -7,7 +7,7 @@ import {
   useState,
   type ReactNode,
 } from "react";
-import type { CallFailureReason } from "@p2p/shared";
+import type { CallFailureReason } from "@owlsend/shared";
 import { PeerConnection, type ConnectionType } from "../peer";
 import type { FolderEntry } from "../fileTransfer";
 import { api } from "../api";
@@ -344,7 +344,7 @@ export function PresenceProvider({ children, onTransferComplete }: Props) {
       // Desktop auto-save: this is the contact (presence) path, so it's eligible.
       // The main process decides whether it's actually on; a native notification
       // is shown there. We record the path so the UI can offer "Show in folder".
-      const native = typeof window !== "undefined" ? window.rivulet : undefined;
+      const native = typeof window !== "undefined" ? window.owlsend : undefined;
       if (native?.isDesktop && native.autoSaveFile) {
         void (async () => {
           try {
@@ -420,7 +420,7 @@ export function PresenceProvider({ children, onTransferComplete }: Props) {
         status: "completed",
       });
       // Desktop auto-save: write the whole tree to the configured folder.
-      const native = typeof window !== "undefined" ? window.rivulet : undefined;
+      const native = typeof window !== "undefined" ? window.owlsend : undefined;
       if (native?.isDesktop && native.autoSaveFolder) {
         void (async () => {
           try {

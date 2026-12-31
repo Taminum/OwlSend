@@ -1,6 +1,6 @@
 # Builds the web app (Vite → static) and serves it with nginx.
 # Build context must be the repo root:
-#   docker build -f packages/web/Dockerfile -t p2p-web .
+#   docker build -f packages/web/Dockerfile -t owlsend-web .
 #
 # The prebuilt prod image is domain-agnostic: with NO VITE_* build args the
 # bundle derives the API/signaling URLs from the browser's own origin at runtime
@@ -16,7 +16,7 @@ RUN corepack enable && corepack prepare pnpm@10.23.0 --activate
 WORKDIR /repo
 COPY . .
 # Only the web package + its deps — keep the React Native app's deps out of this image.
-RUN pnpm install --frozen-lockfile --filter "@p2p/web..."
+RUN pnpm install --frozen-lockfile --filter "@owlsend/web..."
 
 ARG VITE_API_URL=
 ARG VITE_SIGNALING_URL=
@@ -34,7 +34,7 @@ RUN env \
     ${VITE_TURN_URL:+VITE_TURN_URL="$VITE_TURN_URL"} \
     ${VITE_TURN_USERNAME:+VITE_TURN_USERNAME="$VITE_TURN_USERNAME"} \
     ${VITE_TURN_CREDENTIAL:+VITE_TURN_CREDENTIAL="$VITE_TURN_CREDENTIAL"} \
-    pnpm --filter @p2p/web build
+    pnpm --filter @owlsend/web build
 
 FROM nginx:alpine AS runner
 COPY --from=builder /repo/packages/web/dist /usr/share/nginx/html

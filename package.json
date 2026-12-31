@@ -1,10 +1,10 @@
 {
-  "name": "p2p-transfer",
+  "name": "owlsend",
   "private": true,
   "version": "0.0.0",
   "scripts": {
-    "dev:signaling": "pnpm --filter @p2p/signaling dev",
-    "dev:web": "pnpm --filter @p2p/web dev",
+    "dev:signaling": "pnpm --filter @owlsend/signaling dev",
+    "dev:web": "pnpm --filter @owlsend/web dev",
     "build": "pnpm -r build",
     "typecheck": "pnpm -r typecheck"
   },

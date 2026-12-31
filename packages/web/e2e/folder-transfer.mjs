@@ -9,7 +9,7 @@ import { unzipSync, strFromU8 } from "fflate";
 
 const WEB = "http://localhost:5173";
 const folderName = "myfolder";
-const root = join(tmpdir(), "rivulet-folder-" + Date.now());
+const root = join(tmpdir(), "owlsend-folder-" + Date.now());
 const base = join(root, folderName);
 mkdirSync(join(base, "sub", "deep"), { recursive: true });
 mkdirSync(join(base, "empty"), { recursive: true }); // empty subfolder — should be skipped

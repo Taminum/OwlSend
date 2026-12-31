@@ -1,5 +1,5 @@
 {
-  "name": "@p2p/web",
+  "name": "@owlsend/web",
   "private": true,
   "version": "0.0.0",
   "type": "module",
@@ -11,7 +11,7 @@
     "test:e2e": "node e2e/contact-transfer.mjs"
   },
   "dependencies": {
-    "@p2p/shared": "workspace:*",
+    "@owlsend/shared": "workspace:*",
     "fflate": "^0.8.3",
     "jsqr": "^1.4.0",
     "qrcode": "^1.5.4",

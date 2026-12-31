@@ -9,7 +9,7 @@
 // Run against a dev API started with the same secret:
 //   PORT=8083 TURN_SECRET=testsecret \
 //     TURN_URLS="turn:example.com:3478?transport=udp,turn:example.com:3478?transport=tcp" \
-//     pnpm --filter @p2p/api dev
+//     pnpm --filter @owlsend/api dev
 //   TURN_API=http://localhost:8083 TURN_SECRET=testsecret node e2e/turn.mjs
 //
 // The last case exhausts the rate limit, so a re-run within a minute reports a

@@ -4,9 +4,9 @@
     "strict": true,
     "noEmit": true,
     "skipLibCheck": true,
-    // Consume @p2p/shared straight from its TS source, same as web/desktop.
+    // Consume @owlsend/shared straight from its TS source, same as web/desktop.
     "paths": {
-      "@p2p/shared": ["../shared/src/index.ts"]
+      "@owlsend/shared": ["../shared/src/index.ts"]
     }
   },
   "include": ["src", "App.tsx", "index.js"]

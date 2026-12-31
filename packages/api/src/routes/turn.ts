@@ -49,7 +49,7 @@ export function mintTurnCredential(secret: string, ttlSeconds: number): {
   const expiry = Math.floor(Date.now() / 1000) + ttlSeconds;
   // coturn parses everything left of the ':' as the expiry; the suffix is a
   // free-form label it does not interpret.
-  const username = `${expiry}:rivulet`;
+  const username = `${expiry}:owlsend`;
   const credential = crypto.createHmac("sha1", secret).update(username).digest("base64");
   return { username, credential };
 }

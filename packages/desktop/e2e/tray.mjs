@@ -2,7 +2,7 @@
 // signaling connection in the renderer stays alive and the user keeps receiving
 // transfers), reopening works, and only Quit actually exits the process.
 //
-// RIVULET_URL=about:blank so no server is needed — the tray/close logic is
+// OWLSEND_URL=about:blank so no server is needed — the tray/close logic is
 // independent of page content.
 import { _electron as electron } from "playwright";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -19,10 +19,10 @@ async function main() {
     if (!ok) failures++;
   };
 
-  const userData = mkdtempSync(join(tmpdir(), "rivulet-tray-"));
+  const userData = mkdtempSync(join(tmpdir(), "owlsend-tray-"));
   const app = await electron.launch({
     args: [join(desktopDir, "main.js"), `--user-data-dir=${userData}`],
-    env: { ...process.env, RIVULET_URL: "about:blank" },
+    env: { ...process.env, OWLSEND_URL: "about:blank" },
   });
 
   try {

@@ -17,7 +17,7 @@ importers:
       '@notifee/react-native':
         specifier: ^9.1.8
         version: 9.1.8(react-native@0.75.4(@babel/core@7.29.7)(@babel/preset-env@7.29.7(@babel/core@7.29.7))(@types/react@18.3.31)(encoding@0.1.13)(react@18.3.1)(typescript@5.9.3))
-      '@p2p/shared':
+      '@owlsend/shared':
         specifier: workspace:*
         version: link:../shared
       '@react-native-async-storage/async-storage':
@@ -148,7 +148,7 @@ importers:
 
   packages/signaling:
     dependencies:
-      '@p2p/shared':
+      '@owlsend/shared':
         specifier: workspace:*
         version: link:../shared
       dotenv:
@@ -182,7 +182,7 @@ importers:
 
   packages/web:
     dependencies:
-      '@p2p/shared':
+      '@owlsend/shared':
         specifier: workspace:*
         version: link:../shared
       fflate:

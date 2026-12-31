@@ -93,7 +93,7 @@ export function GlobalTransfers() {
                   {t.savedPath ? (
                     <button
                       className="btn btn-primary btn-sm"
-                      onClick={() => void window.rivulet?.showInFolder?.(t.savedPath!)}
+                      onClick={() => void window.owlsend?.showInFolder?.(t.savedPath!)}
                       title={t.savedPath}
                     >
                       <ReceiveIcon size={14} /> Show in folder

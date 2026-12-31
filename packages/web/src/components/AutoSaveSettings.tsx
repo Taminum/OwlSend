@@ -5,7 +5,7 @@ import type { AutoSaveConfig } from "../fileTransfer";
 // the Electron main process (desktop-local, not synced to the account), so this
 // component reads/writes it over the native bridge rather than the API.
 export function AutoSaveSettings() {
-  const native = typeof window !== "undefined" ? window.rivulet : undefined;
+  const native = typeof window !== "undefined" ? window.owlsend : undefined;
   const [config, setConfig] = useState<AutoSaveConfig | null>(null);
 
   useEffect(() => {

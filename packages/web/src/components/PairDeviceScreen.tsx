@@ -9,14 +9,14 @@ import { PulseLine } from "./PulseLine";
 type Phase = "loading" | "pending" | "expired" | "error";
 
 function detectPlatform(): string {
-  if (typeof window !== "undefined" && window.rivulet?.isDesktop) return "windows";
+  if (typeof window !== "undefined" && window.owlsend?.isDesktop) return "windows";
   return "web";
 }
 
 // Default label for this device: the real machine name on desktop, otherwise a
 // browser/OS guess. The user can rename it later from "Paired devices".
 async function detectDeviceName(): Promise<string> {
-  const native = typeof window !== "undefined" ? window.rivulet : undefined;
+  const native = typeof window !== "undefined" ? window.owlsend : undefined;
   if (native?.deviceName) {
     try {
       const { name } = await native.deviceName();
@@ -133,7 +133,7 @@ export function PairDeviceScreen({ onCancel }: { onCancel?: () => void }) {
             <span className="share-code big">{code}</span>
           </div>
           <div className="qr-block">
-            <QrCode text={`rivuletsend://pair?code=${code}`} size={128} />
+            <QrCode text={`owlsend://pair?code=${code}`} size={128} />
             <span className="muted">or scan with a signed-in device</span>
           </div>
           <div className="status-line" style={{ marginTop: 18 }}>

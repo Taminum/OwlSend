@@ -1,4 +1,4 @@
-// Rivulet desktop shell. Electron's renderer is Chromium, so the whole web app
+// OwlSend desktop shell. Electron's renderer is Chromium, so the whole web app
 // (WebRTC, signaling, accounts, contacts, history, folders) runs inside a
 // BrowserWindow unmodified. On top of that we expose native folder IPC so the
 // receiver can write a real folder tree to disk — no File System Access API
@@ -27,7 +27,7 @@ let isQuitting = false;
 // signaling URLs. So all the user has to choose is one thing — the address of
 // their server. It's stored here and can be changed from the menu later.
 //
-// RIVULET_URL overrides everything, for development and the e2e tests.
+// OWLSEND_URL overrides everything, for development and the e2e tests.
 
 function serverConfigPath() {
   return path.join(app.getPath("userData"), "server.json");
@@ -120,7 +120,7 @@ const startHidden = process.argv.includes("--hidden");
 
 // Pick what to show on launch: env override, then a saved server, else setup.
 function loadStart(win) {
-  const override = process.env.RIVULET_URL;
+  const override = process.env.OWLSEND_URL;
   if (override) return win.loadURL(override);
   const saved = readServerUrl();
   if (saved) return win.loadURL(saved);

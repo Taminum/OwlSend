@@ -1,5 +1,5 @@
 import ReactNativeBlobUtil from 'react-native-blob-util';
-import {CHUNK_SIZE, type DataChannelMessage} from '@p2p/shared';
+import {CHUNK_SIZE, type DataChannelMessage} from '@owlsend/shared';
 import type {RNDataChannel} from '../rtc/webrtc';
 import type {PickedFile} from '../files/pick';
 import {createReceiveSink, type ReceiveSink} from '../files/save';

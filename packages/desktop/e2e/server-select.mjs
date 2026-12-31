@@ -4,7 +4,7 @@
 // security-relevant part — a remote page cannot switch the server out from
 // under the user.
 //
-// A throwaway HTTP server plays the role of "your RivuletSend server": it just
+// A throwaway HTTP server plays the role of "your OwlSend server": it just
 // answers /api/health and serves a page with a known marker.
 import { _electron as electron } from "playwright";
 import http from "node:http";
@@ -40,7 +40,7 @@ async function main() {
   };
 
   const { server, url } = await startFakeServer();
-  const userData = mkdtempSync(join(tmpdir(), "rivulet-srv-"));
+  const userData = mkdtempSync(join(tmpdir(), "owlsend-srv-"));
   const launch = () =>
     electron.launch({ args: [join(desktopDir, "main.js"), `--user-data-dir=${userData}`] });
 
@@ -59,7 +59,7 @@ async function main() {
 
     // Security: the now-loaded remote page must not be able to redirect the
     // shell to another server.
-    const guard = await win.evaluate(() => window.rivulet.server.set("http://attacker.example"));
+    const guard = await win.evaluate(() => window.owlsend.server.set("http://attacker.example"));
     check("a remote page cannot switch the server", guard && guard.ok === false, JSON.stringify(guard));
     check("remote set did not navigate away", (await win.locator("#fake-app").count()) === 1);
 
@@ -73,7 +73,7 @@ async function main() {
     check("saved server loads directly on next launch", (await win.locator("#url").count()) === 0);
 
     // Switching server (as the menu does) returns to the setup screen, prefilled.
-    await win.evaluate(() => window.rivulet.server.get()).then((saved) =>
+    await win.evaluate(() => window.owlsend.server.get()).then((saved) =>
       check("saved url is the normalized origin", saved === url, saved),
     );
 
@@ -85,7 +85,7 @@ async function main() {
       const w = await a.firstWindow();
       await w.waitForLoadState("domcontentloaded");
       // It loads the saved (good) server; drive the test IPC directly.
-      const r = await w.evaluate(() => window.rivulet.server.test("http://127.0.0.1:1"));
+      const r = await w.evaluate(() => window.owlsend.server.test("http://127.0.0.1:1"));
       await a.close();
       return r;
     })();
