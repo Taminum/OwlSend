@@ -222,7 +222,16 @@ jobs:
           export ALLOWED_ORIGINS=http://127.0.0.1:15173
           export VITE_API_URL=http://127.0.0.1:18081
           export VITE_SIGNALING_URL=ws://127.0.0.1:18080
-          trap 'kill $(jobs -p) 2>/dev/null || true' EXIT
+          cleanup() {
+            status=$?
+            if [ "$status" -ne 0 ]; then
+              echo "----- api.log -----"; tail -80 /tmp/api.log || true
+              echo "----- signaling.log -----"; tail -80 /tmp/signaling.log || true
+              echo "----- web.log -----"; tail -80 /tmp/web.log || true
+            fi
+            kill $(jobs -p) 2>/dev/null || true
+          }
+          trap cleanup EXIT
 
           PORT=18081 node packages/api/dist/server.js > /tmp/api.log 2>&1 &
           PORT=18080 API_INTERNAL_URL=http://127.0.0.1:18081 node packages/signaling/dist/server.js > /tmp/signaling.log 2>&1 &
@@ -234,6 +243,11 @@ jobs:
             sleep 1
           done
           curl -fsS http://127.0.0.1:18081/health >/dev/null
+          for i in $(seq 1 30); do
+            if (echo > /dev/tcp/127.0.0.1/18080) 2>/dev/null; then break; fi
+            sleep 1
+          done
+          (echo > /dev/tcp/127.0.0.1/18080)
           for i in $(seq 1 30); do
             if curl -fsS http://127.0.0.1:15173/ >/dev/null 2>&1; then break; fi
             sleep 1
