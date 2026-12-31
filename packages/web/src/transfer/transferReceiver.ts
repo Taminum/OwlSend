@@ -832,7 +832,9 @@ export class TransferReceiver {
       const files: IncomingFolder["files"] = [];
       for (const entry of st.manifest.entries) {
         const artifact = st.delivered.get(entry.id);
-        if (artifact?.blob) files.push({ relativePath: entry.relativePath, blob: artifact.blob });
+        if (artifact?.blob) {
+          files.push({ relativePath: entry.relativePath, blob: artifact.blob, opfs: artifact.opfs });
+        }
       }
       this.onFolder({
         folderId: st.transferId,
@@ -1375,7 +1377,7 @@ export class TransferReceiver {
         const files: IncomingFolder["files"] = [];
         for (const entry of folder.manifest.entries) {
           const a = folder.artifacts.get(entry.id);
-          if (a?.blob) files.push({ relativePath: entry.relativePath, blob: a.blob });
+          if (a?.blob) files.push({ relativePath: entry.relativePath, blob: a.blob, opfs: a.opfs });
         }
         const folderId = folder.folderId;
         const folderName = folder.folderName;

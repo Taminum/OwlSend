@@ -3,7 +3,7 @@
 // and whole folder trees. Bytes are written on disk in a worker and never
 // accumulated in JS memory; the finished artifact is a disk-backed Blob/File
 // that streams on download/preview/save.
-import type { ToOpfsWorker, FromOpfsWorker } from "./opfsMessages";
+import type { ToOpfsWorker, FromOpfsWorker, ZipSourceFile } from "./opfsMessages";
 import { markInProgress, markCompleted, markAborted, removeRecord, touch } from "./transferStore";
 
 const HEARTBEAT_MS = 5_000;
@@ -89,6 +89,14 @@ export class OpfsSession {
   // `data` is transferred to the worker; the caller must not reuse it.
   writeEntry(key: string, at: number, data: ArrayBuffer): Promise<void> {
     return this.request((reqId) => ({ type: "write", reqId, key, at, data }), [data]).then(() => undefined);
+  }
+
+  // Stream a ZIP of OPFS-staged entries directly in the worker: source files
+  // are read with a reused buffer through a sync access handle and written to
+  // the open "main" handle, so no chunk buffers cross isolates or pile up.
+  async zipFromOpfs(sourceRoot: string, files: ZipSourceFile[], dirs: string[]): Promise<number> {
+    const { size } = await this.request((reqId) => ({ type: "zip", reqId, sourceRoot, files, dirs }));
+    return size ?? 0;
   }
 
   async closeEntry(key: string, expectedSize: number): Promise<number> {

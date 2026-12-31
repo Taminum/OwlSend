@@ -38,6 +38,7 @@ export interface SinkArtifact {
   mimeType: string;
   savedPath?: string;
   release?: () => Promise<void>;
+  opfs?: { rootName: string; entryKey: string };
 }
 
 export interface EntrySink {
@@ -165,7 +166,12 @@ class OpfsFolderEntrySink implements EntrySink {
       await this.parent.session.closeEntry(this.state.meta.id, expectedSize);
       this.state.closed = true;
       const blob = await this.parent.session.getBlob(this.state.meta.id, this.state.meta.mimeType);
-      return { blob, size: expectedSize, mimeType: this.state.meta.mimeType };
+      return {
+        blob,
+        size: expectedSize,
+        mimeType: this.state.meta.mimeType,
+        opfs: { rootName: this.parent.session.rootName, entryKey: this.state.meta.id },
+      };
     } catch (err) {
       throw new SinkError(reasonFromError(err), (err as Error).message);
     }

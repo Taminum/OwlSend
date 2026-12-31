@@ -62,7 +62,7 @@ export interface FolderProgress {
 export interface IncomingFolder {
   folderId: string;
   folderName: string;
-  files: { relativePath: string; blob: Blob }[];
+  files: { relativePath: string; blob: Blob; opfs?: { rootName: string; entryKey: string } }[];
   dirs?: string[];
   verified?: boolean;
   legacy?: boolean;

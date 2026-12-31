@@ -293,11 +293,25 @@ export async function downloadFolderAsZip(folder: IncomingFolder): Promise<void>
     let offset = 0;
     try {
       await session.openEntry("main");
-      await streamZip(files, dirs, async (chunk) => {
-        const copy = chunk.slice();
-        await session.writeEntry("main", offset, copy.buffer);
-        offset += chunk.byteLength;
-      });
+      const roots = new Set(files.map((f) => f.opfs?.rootName).filter((r): r is string => !!r));
+      if (files.length > 0 && files.every((f) => f.opfs) && roots.size === 1) {
+        const sourceRoot = [...roots][0]!;
+        const specs = files
+          .map((f) => ({
+            relativePath: safeRelativeParts(f.relativePath)?.join("/") ?? "",
+            entryKey: f.opfs!.entryKey,
+            size: f.blob.size,
+          }))
+          .filter((f) => f.relativePath);
+        const safeDirs = dirs.map((d) => safeRelativeParts(d)?.join("/") ?? "").filter(Boolean);
+        offset = await session.zipFromOpfs(sourceRoot, specs, safeDirs);
+      } else {
+        await streamZip(files, dirs, async (chunk) => {
+          const copy = chunk.slice();
+          await session.writeEntry("main", offset, copy.buffer);
+          offset += chunk.byteLength;
+        });
+      }
       await session.closeEntry("main", offset);
       await session.finalize();
       const blob = await session.getBlob("main", "application/zip");
