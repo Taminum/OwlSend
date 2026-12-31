@@ -410,7 +410,6 @@ export function PresenceProvider({ children, onTransferComplete }: Props) {
           })();
         }
       }
-      }
       completeRef.current?.({
         id: file.id,
         name: file.name,
