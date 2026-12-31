@@ -21,7 +21,7 @@ function Root() {
     if (t.direction === "send") {
       try {
         await api.createTransfer({
-          recipientUserId: t.counterpartUserId ?? undefined,
+          recipientUserId: t.counterpartUserId || undefined,
           fileName: t.name || "file",
           fileSize: t.size,
           status: t.status,

@@ -85,6 +85,24 @@ export function PresenceProvider({ children, onTransferComplete }: Props) {
     peerId: string | null;
   } | null>(null);
   const activePeerRef = useRef<string | null>(null);
+  // Whether activePeerRef holds a contact userId or one of my own device ids.
+  // Device ids are not user ids, so they must never be sent as recipientUserId
+  // to the history API (FK violation).
+  const activePeerKindRef = useRef<"contact" | "device" | null>(null);
+  const counterpartUserId = () =>
+    activePeerKindRef.current === "contact" ? activePeerRef.current : null;
+  // Object URLs handed to the UI for received files; revoked on logout/unmount
+  // so blobs don't stay pinned for the lifetime of the tab.
+  const objectUrlsRef = useRef<Set<string>>(new Set());
+  const trackObjectUrl = (blob: Blob) => {
+    const url = URL.createObjectURL(blob);
+    objectUrlsRef.current.add(url);
+    return url;
+  };
+  const revokeObjectUrls = () => {
+    for (const url of objectUrlsRef.current) URL.revokeObjectURL(url);
+    objectUrlsRef.current.clear();
+  };
   const sentNamesRef = useRef<Map<string, string>>(new Map());
   const activeSendsRef = useRef<Map<string, { name: string; size: number; peerId: string | null }>>(
     new Map(),
@@ -159,10 +177,14 @@ export function PresenceProvider({ children, onTransferComplete }: Props) {
     if (!user) {
       peerRef.current?.close();
       peerRef.current = null;
+      activePeerRef.current = null;
+      activePeerKindRef.current = null;
+      revokeObjectUrls();
       setOnline(false);
       setOnlineContacts(new Set());
       setOnlineDevices(new Set());
       setFolders([]);
+      setTransfers([]);
       return;
     }
 
@@ -279,6 +301,7 @@ export function PresenceProvider({ children, onTransferComplete }: Props) {
       }
       const hadFolder = fm !== null;
       activePeerRef.current = null;
+      activePeerKindRef.current = null;
       setActivePeerId(null);
       // A real mid-send drop of the current queued target: mark it failed and
       // move on so the rest of the batch still gets a chance.
@@ -304,13 +327,14 @@ export function PresenceProvider({ children, onTransferComplete }: Props) {
         advanceRef.current(false);
       } else {
         activePeerRef.current = null;
+        activePeerKindRef.current = null;
         setActivePeerId(null);
       }
     };
     peer.onError = (message) => setCallError(message);
     peer.onSendStart = ({ id, name, size }) => {
       sentNamesRef.current.set(id, name);
-      activeSendsRef.current.set(id, { name, size, peerId: activePeerRef.current });
+      activeSendsRef.current.set(id, { name, size, peerId: counterpartUserId() });
       upsertTransfer(id, { id, name, size, direction: "send", transferred: 0 });
     };
     peer.onSendProgress = ({ id, sent, total }) => {
@@ -322,7 +346,7 @@ export function PresenceProvider({ children, onTransferComplete }: Props) {
           name: sentNamesRef.current.get(id) ?? "file",
           size: total,
           direction: "send",
-          counterpartUserId: activePeerRef.current,
+          counterpartUserId: counterpartUserId(),
           status: "completed",
         });
         sentNamesRef.current.delete(id);
@@ -331,7 +355,7 @@ export function PresenceProvider({ children, onTransferComplete }: Props) {
     peer.onReceiveProgress = ({ id, received, total }) =>
       upsertTransfer(id, { id, transferred: received, size: total, direction: "receive" });
     peer.onIncomingFile = (file) => {
-      const url = URL.createObjectURL(file.blob);
+      const url = trackObjectUrl(file.blob);
       upsertTransfer(file.id, {
         id: file.id,
         name: file.name,
@@ -349,7 +373,7 @@ export function PresenceProvider({ children, onTransferComplete }: Props) {
         void (async () => {
           try {
             const bytes = new Uint8Array(await file.blob.arrayBuffer());
-            const res = await native.autoSaveFile!({ name: file.name, bytes, fromContact: true });
+            const res = await native.autoSaveFile!({ name: file.name, bytes });
             if (res.saved && res.path) upsertTransfer(file.id, { id: file.id, savedPath: res.path });
           } catch {
             /* fall back to the in-app Save button */
@@ -361,7 +385,7 @@ export function PresenceProvider({ children, onTransferComplete }: Props) {
         name: file.name,
         size: file.size,
         direction: "receive",
-        counterpartUserId: activePeerRef.current,
+        counterpartUserId: counterpartUserId(),
         status: "completed",
       });
     };
@@ -382,7 +406,7 @@ export function PresenceProvider({ children, onTransferComplete }: Props) {
           folderName: start.folderName,
           totalFiles: start.totalFiles,
           totalBytes: start.totalBytes,
-          peerId: activePeerRef.current,
+          peerId: counterpartUserId(),
         };
       }
     };
@@ -416,7 +440,7 @@ export function PresenceProvider({ children, onTransferComplete }: Props) {
         name: folderHistoryName(folder.folderName, folder.files.length),
         size: folder.files.reduce((n, f) => n + f.blob.size, 0),
         direction: "receive",
-        counterpartUserId: activePeerRef.current,
+        counterpartUserId: counterpartUserId(),
         status: "completed",
       });
       // Desktop auto-save: write the whole tree to the configured folder.
@@ -433,7 +457,6 @@ export function PresenceProvider({ children, onTransferComplete }: Props) {
             const res = await native.autoSaveFolder!({
               folderName: folder.folderName,
               files,
-              fromContact: true,
             });
             if (res.saved && res.path) {
               upsertFolder(folder.folderId, { folderId: folder.folderId, savedPath: res.path });
@@ -488,14 +511,21 @@ export function PresenceProvider({ children, onTransferComplete }: Props) {
       if (reconnectTimer) clearTimeout(reconnectTimer);
       peer.close();
       peerRef.current = null;
+      activePeerRef.current = null;
+      activePeerKindRef.current = null;
+      revokeObjectUrls();
       setOnline(false);
       setOnlineContacts(new Set());
       setOnlineDevices(new Set());
       setFolders([]);
+      setTransfers([]);
       setCallStatus("idle");
       setActivePeerId(null);
     };
   }, [user, upsertTransfer]);
+
+  // Revoke any remaining blob URLs when the provider unmounts.
+  useEffect(() => () => revokeObjectUrls(), []);
 
   // Place the call for the queue's current contact.
   const startCurrent = useCallback(() => {
@@ -508,6 +538,7 @@ export function PresenceProvider({ children, onTransferComplete }: Props) {
     setConnectionType("unknown");
     pendingFilesRef.current = q.files;
     activePeerRef.current = id;
+    activePeerKindRef.current = q.kind;
     setActivePeerId(id);
     setCallStatus("connecting");
     if (q.kind === "device") peer.callDevice(id);
@@ -530,6 +561,7 @@ export function PresenceProvider({ children, onTransferComplete }: Props) {
         transitioningRef.current = false;
         setCallStatus("idle");
         activePeerRef.current = null;
+        activePeerKindRef.current = null;
         setActivePeerId(null);
       }
     },

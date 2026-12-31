@@ -7,6 +7,8 @@ const { app, BrowserWindow, ipcMain, dialog, Notification, shell, Menu, Tray, na
 const path = require("node:path");
 const fs = require("node:fs");
 const os = require("node:os");
+const { pathToFileURL } = require("node:url");
+const { sanitizeFileName, safeRelativeParts, resolveWithin, isInsideOrEqual } = require("./pathSafety");
 
 // Brand owl, used for the window/taskbar and the tray. Packed into the asar
 // under assets/ so it resolves at runtime (build/ is buildResources and isn't
@@ -16,6 +18,12 @@ const TRAY_ICON_PATH = path.join(__dirname, "assets", "tray.png");
 
 let mainWindow = null;
 let tray = null;
+// The directory the user picked via pick-save-dir in this window session. Only
+// writes inside this directory are allowed; the renderer never supplies a root.
+let lastSaveDir = null;
+// Directories the main process itself wrote to or the user picked — the only
+// roots shell.showItemInFolder may reveal.
+const knownSaveRoots = new Set();
 // Distinguishes "user closed the window" (hide to tray) from "user chose Quit"
 // (actually exit). See the window 'close' handler.
 let isQuitting = false;
@@ -59,6 +67,79 @@ function normalizeServerUrl(input) {
   } catch {
     return null;
   }
+}
+
+const SETUP_URL = pathToFileURL(path.join(__dirname, "setup.html")).href;
+
+// The origin the shell is currently allowed to load and trust for IPC: the
+// dev/test override, else the saved server origin.
+function appOrigin() {
+  const override = process.env.OWLSEND_URL;
+  if (override) {
+    try {
+      const u = new URL(override);
+      if (u.protocol === "http:" || u.protocol === "https:") return u.origin;
+    } catch {
+      /* ignore malformed override */
+    }
+  }
+  return readServerUrl();
+}
+
+function senderFrameUrl(event) {
+  try {
+    return event.senderFrame && typeof event.senderFrame.url === "string" ? event.senderFrame.url : "";
+  } catch {
+    return "";
+  }
+}
+
+function isFromMainWindow(event) {
+  try {
+    return Boolean(mainWindow) && event.sender === mainWindow.webContents;
+  } catch {
+    return false;
+  }
+}
+
+// The remote web app loaded from the selected server may use the file APIs.
+function isTrustedAppSender(event) {
+  if (!isFromMainWindow(event)) return false;
+  const url = senderFrameUrl(event);
+  if (!url) return false;
+  try {
+    const u = new URL(url);
+    if (u.protocol !== "http:" && u.protocol !== "https:") return false;
+    const allowed = appOrigin();
+    return Boolean(allowed) && u.origin === allowed;
+  } catch {
+    return false;
+  }
+}
+
+// Only the local setup page may read/change the server setting.
+function isTrustedSetupSender(event) {
+  if (!isFromMainWindow(event)) return false;
+  const url = senderFrameUrl(event);
+  if (!url) return false;
+  return url.split("#")[0].split("?")[0] === SETUP_URL;
+}
+
+function isAllowedNavigation(target) {
+  if (!target) return false;
+  if (target.split("#")[0].split("?")[0] === SETUP_URL) return true;
+  try {
+    const u = new URL(target);
+    if (u.protocol !== "http:" && u.protocol !== "https:") return false;
+    const allowed = appOrigin();
+    return Boolean(allowed) && u.origin === allowed;
+  } catch {
+    return false;
+  }
+}
+
+function isBytePayload(value) {
+  return Array.isArray(value) || ArrayBuffer.isView(value);
 }
 
 // Confirm an address is actually a OwlSend server before committing to it,
@@ -128,6 +209,7 @@ function loadStart(win) {
 }
 
 function createWindow() {
+  lastSaveDir = null;
   const win = new BrowserWindow({
     width: 1120,
     height: 780,
@@ -139,9 +221,30 @@ function createWindow() {
       preload: path.join(__dirname, "preload.js"),
       contextIsolation: true,
       nodeIntegration: false,
+      sandbox: true,
     },
   });
   mainWindow = win;
+
+  // Links that ask for a new window (e.g. GitHub releases) open in the system
+  // browser; everything else is denied. No Electron window inherits the preload.
+  win.webContents.setWindowOpenHandler(({ url }) => {
+    try {
+      const u = new URL(url);
+      if (u.protocol === "http:" || u.protocol === "https:") void shell.openExternal(u.href);
+    } catch {
+      /* malformed URL -> deny */
+    }
+    return { action: "deny" };
+  });
+
+  // The renderer may only navigate within the selected server (or to the local
+  // setup page when switching servers). Anything else is blocked.
+  const guardNavigation = (event, url) => {
+    if (!isAllowedNavigation(url)) event.preventDefault();
+  };
+  win.webContents.on("will-navigate", guardNavigation);
+  win.webContents.on("will-redirect", guardNavigation);
 
   // Closing the window hides it to the tray rather than quitting: the web app
   // (and its signaling connection) keeps running in the hidden renderer, so the
@@ -245,9 +348,15 @@ app.on("before-quit", () => {
 
 // --- Server selection IPC (used by setup.html) ---
 
-ipcMain.handle("server:get", () => readServerUrl());
+ipcMain.handle("server:get", (event) => {
+  if (!isTrustedSetupSender(event) && !isTrustedAppSender(event)) throw new Error("not_allowed");
+  return readServerUrl();
+});
 
-ipcMain.handle("server:test", async (_event, url) => {
+ipcMain.handle("server:test", async (event, url) => {
+  if (!isTrustedSetupSender(event) && !isTrustedAppSender(event)) {
+    return { ok: false, error: "not_allowed" };
+  }
   const normalized = normalizeServerUrl(url);
   if (!normalized) return { ok: false, error: "That doesn't look like a valid address." };
   return { ...(await testServer(normalized)), url: normalized };
@@ -257,10 +366,10 @@ ipcMain.handle("server:set", (event, url) => {
   // Only the local setup page may redirect the shell. Without this guard a
   // compromised remote page could silently point the app at an attacker's
   // server and phish the next sign-in.
-  const from = event.senderFrame && event.senderFrame.url ? event.senderFrame.url : "";
-  if (!from.startsWith("file://")) return { ok: false, error: "not_allowed" };
+  if (!isTrustedSetupSender(event)) return { ok: false, error: "not_allowed" };
   const normalized = normalizeServerUrl(url);
   if (!normalized) return { ok: false, error: "invalid" };
+  lastSaveDir = null;
   writeServerUrl(normalized);
   if (mainWindow) mainWindow.loadURL(normalized);
   return { ok: true, url: normalized };
@@ -314,16 +423,26 @@ function uniquePath(dir, name) {
   return candidate;
 }
 
-ipcMain.handle("autosave:get", () => readConfig());
+ipcMain.handle("autosave:get", (event) => {
+  if (!isTrustedAppSender(event)) throw new Error("not_allowed");
+  return readConfig();
+});
 
-ipcMain.handle("autosave:set", (_event, patch) => {
-  const next = { ...readConfig(), ...(patch ?? {}) };
+// The renderer may only toggle the switch. The directory is chosen exclusively
+// through the native dialog (autosave:pick-dir) and kept in the main process —
+// a renderer-supplied `dir` is ignored.
+ipcMain.handle("autosave:set", (event, patch) => {
+  if (!isTrustedAppSender(event)) throw new Error("not_allowed");
+  const current = readConfig();
+  const enabled = patch && typeof patch.enabled === "boolean" ? patch.enabled : current.enabled;
+  const next = { enabled, dir: current.dir };
   writeConfig(next);
   return next;
 });
 
 // Pick the auto-save folder; persists it and returns the updated config.
-ipcMain.handle("autosave:pick-dir", async () => {
+ipcMain.handle("autosave:pick-dir", async (event) => {
+  if (!isTrustedAppSender(event)) throw new Error("not_allowed");
   const res = await dialog.showOpenDialog({
     properties: ["openDirectory", "createDirectory"],
     defaultPath: readConfig().dir,
@@ -334,16 +453,21 @@ ipcMain.handle("autosave:pick-dir", async () => {
   return next;
 });
 
-// Save an incoming file, but only when auto-save is on AND it came from a
-// contact — one-time-code transfers still get the manual prompt in the renderer,
-// since a code can end up in more hands than a contact relationship implies.
-ipcMain.handle("autosave:save-file", async (_event, { name, bytes, fromContact }) => {
+// Save an incoming file into the configured auto-save folder. Eligibility is
+// decided here from main-process state (the persisted switch and a directory
+// chosen through the dialog) rather than a renderer-supplied boolean. The
+// one-time-code flow simply never calls this; it keeps the manual prompt.
+ipcMain.handle("autosave:save-file", async (event, arg) => {
+  if (!isTrustedAppSender(event)) throw new Error("not_allowed");
   const config = readConfig();
-  if (!config.enabled || !fromContact) return { saved: false };
+  if (!config.enabled) return { saved: false };
+  const { name, bytes } = arg ?? {};
+  if (!isBytePayload(bytes)) throw new Error("invalid_payload");
   await fs.promises.mkdir(config.dir, { recursive: true });
-  const safeName = path.basename(name || "file"); // strip any path components
+  const safeName = sanitizeFileName(name, "file");
   const target = uniquePath(config.dir, safeName);
   await fs.promises.writeFile(target, Buffer.from(bytes));
+  knownSaveRoots.add(path.resolve(config.dir));
 
   if (Notification.isSupported()) {
     const note = new Notification({ title: "Saved", body: path.basename(target) });
@@ -367,88 +491,84 @@ function uniqueDir(parent, name) {
 }
 
 // Auto-save a whole received folder tree, same gating as single files.
-ipcMain.handle("autosave:save-folder", async (_event, { folderName, files, fromContact }) => {
+ipcMain.handle("autosave:save-folder", async (event, arg) => {
+  if (!isTrustedAppSender(event)) throw new Error("not_allowed");
   const config = readConfig();
-  if (!config.enabled || !fromContact) return { saved: false };
+  if (!config.enabled) return { saved: false };
+  const { folderName, files } = arg ?? {};
+  if (!Array.isArray(files)) throw new Error("invalid_payload");
   await fs.promises.mkdir(config.dir, { recursive: true });
-  const safeName = path.basename(folderName || "folder");
+  const safeName = sanitizeFileName(folderName, "folder");
   const root = uniqueDir(config.dir, safeName);
+  let written = 0;
 
   for (const f of files) {
+    if (!f || !isBytePayload(f.bytes)) continue;
+    const parts = safeRelativeParts(f.relativePath);
+    if (!parts) continue; // reject traversal / absolute / empty segments
     // relativePath is like "MyFolder/sub/a.txt"; drop the leading folder segment
     // so files land under our (possibly de-duplicated) root.
-    const parts = String(f.relativePath).split("/").filter(Boolean);
-    const rel = parts[0] === safeName ? parts.slice(1).join("/") : parts.join("/");
-    const target = path.resolve(root, rel);
-    if (!target.startsWith(path.resolve(root))) continue; // guard traversal
+    if (parts[0] === safeName) parts.shift();
+    if (parts.length === 0) continue;
+    const target = resolveWithin(root, parts);
+    if (!target) continue; // guard traversal
     await fs.promises.mkdir(path.dirname(target), { recursive: true });
     await fs.promises.writeFile(target, Buffer.from(f.bytes));
+    written += 1;
   }
 
+  if (written === 0) return { saved: false };
+  knownSaveRoots.add(path.resolve(config.dir));
   if (Notification.isSupported()) {
-    const note = new Notification({ title: "Saved folder", body: `${path.basename(root)} (${files.length} files)` });
+    const note = new Notification({ title: "Saved folder", body: `${path.basename(root)} (${written} files)` });
     note.on("click", () => shell.showItemInFolder(root));
     note.show();
   }
   return { saved: true, path: root };
 });
 
-ipcMain.handle("autosave:show-in-folder", (_event, fullPath) => {
-  if (typeof fullPath === "string" && fullPath) shell.showItemInFolder(fullPath);
+ipcMain.handle("autosave:show-in-folder", (event, fullPath) => {
+  if (!isTrustedAppSender(event)) throw new Error("not_allowed");
+  if (typeof fullPath !== "string" || !fullPath) return false;
+  const roots = [readConfig().dir, lastSaveDir, ...knownSaveRoots].filter(Boolean);
+  if (!roots.some((root) => isInsideOrEqual(root, fullPath))) return false;
+  shell.showItemInFolder(path.resolve(fullPath));
+  return true;
 });
 
 // --- Native folder IPC ---
 
-// Choose a destination directory to save a received folder into.
-ipcMain.handle("pick-save-dir", async () => {
+// Choose a destination directory to save a received folder into. The main
+// process remembers it; write-folder-file writes only inside this root.
+ipcMain.handle("pick-save-dir", async (event) => {
+  if (!isTrustedAppSender(event)) throw new Error("not_allowed");
   const res = await dialog.showOpenDialog({ properties: ["openDirectory", "createDirectory"] });
-  return res.canceled ? null : (res.filePaths[0] ?? null);
+  if (res.canceled || !res.filePaths[0]) return null;
+  lastSaveDir = res.filePaths[0];
+  knownSaveRoots.add(path.resolve(lastSaveDir));
+  return lastSaveDir;
 });
 
-// Write one received file's bytes to destRoot/relativePath, creating dirs as needed.
-ipcMain.handle("write-folder-file", async (_event, { destRoot, relativePath, bytes }) => {
-  const target = path.join(destRoot, relativePath);
-  // Guard against path traversal in a malicious relativePath.
-  const resolved = path.resolve(target);
-  if (!resolved.startsWith(path.resolve(destRoot))) throw new Error("invalid path");
-  await fs.promises.mkdir(path.dirname(resolved), { recursive: true });
-  await fs.promises.writeFile(resolved, Buffer.from(bytes));
+// Write one received file's bytes to <lastSaveDir>/relativePath, creating dirs
+// as needed. The root comes from the main-process dialog choice, never from the
+// renderer, and relativePath is validated against traversal.
+ipcMain.handle("write-folder-file", async (event, arg) => {
+  if (!isTrustedAppSender(event)) throw new Error("not_allowed");
+  if (!lastSaveDir) throw new Error("no_destination");
+  const { relativePath, bytes } = arg ?? {};
+  if (!isBytePayload(bytes)) throw new Error("invalid_payload");
+  const parts = safeRelativeParts(relativePath);
+  if (!parts) throw new Error("invalid path");
+  const target = resolveWithin(lastSaveDir, parts);
+  if (!target) throw new Error("invalid path");
+  await fs.promises.mkdir(path.dirname(target), { recursive: true });
+  await fs.promises.writeFile(target, Buffer.from(bytes));
   return true;
 });
 
-// Choose a folder to send; returns its file entries (relative paths + sizes + full paths).
-ipcMain.handle("pick-folder", async () => {
-  const res = await dialog.showOpenDialog({ properties: ["openDirectory"] });
-  if (res.canceled || !res.filePaths[0]) return null;
-  const root = res.filePaths[0];
-  const folderName = path.basename(root);
-  const entries = [];
-  walk(root, folderName, entries);
-  return { folderName, entries };
-});
-
-// Read a picked file's bytes (for native sending).
-ipcMain.handle("read-file", async (_event, fullPath) => {
-  return fs.promises.readFile(fullPath);
-});
-
 // This machine's name, used as the default label when pairing this device.
-ipcMain.handle("device-name", () => {
+ipcMain.handle("device-name", (event) => {
+  if (!isTrustedAppSender(event)) throw new Error("not_allowed");
   const host = os.hostname();
   return { name: host || "Windows PC", platform: process.platform };
 });
-
-// Native notification (used on transfer complete).
-ipcMain.handle("notify", (_event, { title, body }) => {
-  if (Notification.isSupported()) new Notification({ title, body }).show();
-});
-
-function walk(dir, prefix, out) {
-  for (const name of fs.readdirSync(dir)) {
-    const full = path.join(dir, name);
-    const stat = fs.statSync(full);
-    const rel = `${prefix}/${name}`;
-    if (stat.isDirectory()) walk(full, rel, out);
-    else if (stat.isFile()) out.push({ relativePath: rel, fullPath: full, size: stat.size });
-  }
-}

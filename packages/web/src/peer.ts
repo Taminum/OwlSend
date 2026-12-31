@@ -98,6 +98,21 @@ async function classifyConnection(pc: RTCPeerConnection): Promise<ConnectionType
   }
 }
 
+// Parse a signaling frame defensively: a malformed message must never throw out
+// of a WebSocket message handler.
+function parseSignaling(data: unknown): ServerToClientMessage | null {
+  if (typeof data !== "string") return null;
+  try {
+    const message = JSON.parse(data) as ServerToClientMessage;
+    if (!message || typeof message !== "object" || typeof (message as { type?: unknown }).type !== "string") {
+      return null;
+    }
+    return message;
+  } catch {
+    return null;
+  }
+}
+
 export class PeerConnection {
   private ws: WebSocket | null = null;
   private pc: RTCPeerConnection | null = null;
@@ -189,7 +204,8 @@ export class PeerConnection {
     return new Promise((resolve, reject) => {
       const ws = this.connectSignaling();
       const onMessage = (event: MessageEvent) => {
-        const message = JSON.parse(event.data) as ServerToClientMessage;
+        const message = parseSignaling(event.data);
+        if (!message) return;
         if (message.type === "created") {
           ws.removeEventListener("message", onMessage);
           resolve(message.code);
@@ -214,7 +230,8 @@ export class PeerConnection {
     return new Promise((resolve, reject) => {
       const ws = this.connectSignaling();
       const onMessage = (event: MessageEvent) => {
-        const message = JSON.parse(event.data) as ServerToClientMessage;
+        const message = parseSignaling(event.data);
+        if (!message) return;
         if (message.type === "ready") {
           ws.removeEventListener("message", onMessage);
           resolve();
@@ -239,7 +256,8 @@ export class PeerConnection {
     return new Promise((resolve, reject) => {
       const ws = this.connectSignaling();
       const onMessage = (event: MessageEvent) => {
-        const message = JSON.parse(event.data) as ServerToClientMessage;
+        const message = parseSignaling(event.data);
+        if (!message) return;
         if (message.type === "authed") {
           ws.removeEventListener("message", onMessage);
           resolve(message.userId);
@@ -568,7 +586,8 @@ export class PeerConnection {
   }
 
   private handleSignalingMessage(event: MessageEvent): void {
-    const message = JSON.parse(event.data) as ServerToClientMessage;
+    const message = parseSignaling(event.data);
+    if (!message) return;
     switch (message.type) {
       case "ready":
         this.setupPeerConnection(message.initiator);
@@ -726,13 +745,23 @@ export class PeerConnection {
   // orchestration here) and forwards everything else to the FileReceiver.
   private onChannelMessage(data: string | ArrayBuffer): void {
     if (typeof data === "string") {
-      const msg = JSON.parse(data) as DataChannelMessage;
+      let msg: DataChannelMessage;
+      try {
+        msg = JSON.parse(data) as DataChannelMessage;
+      } catch {
+        return; // malformed control frame from the peer — ignore
+      }
+      if (!msg || typeof msg !== "object") return;
       switch (msg.type) {
         case "chunk-ack":
-          if (this.activeSend?.id === msg.id) this.activeSend.ackedSeq = msg.contiguousSeq;
+          if (this.activeSend?.id === msg.id && Number.isInteger(msg.contiguousSeq)) {
+            this.activeSend.ackedSeq = msg.contiguousSeq;
+          }
           return;
         case "resume-request":
-          this.onResumeRequest(msg.id, msg.fromSeq);
+          if (typeof msg.id === "string" && Number.isInteger(msg.fromSeq) && msg.fromSeq >= 0) {
+            this.onResumeRequest(msg.id, msg.fromSeq);
+          }
           return;
         case "resume-response":
           return; // receiver side: sender agreed; nothing to do

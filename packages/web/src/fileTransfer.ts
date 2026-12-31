@@ -12,6 +12,7 @@ import {
 } from "@owlsend/shared";
 import { zip } from "fflate";
 import { OpfsWriter, isOpfsSupported, NotEnoughSpaceError } from "./opfs/opfsWriter";
+import { sanitizeBlobMime } from "./previewKind";
 
 // Route a single incoming file's bytes to OPFS (written on disk in a worker)
 // instead of accumulating them in a growing in-memory ArrayBuffer[]. Gated on
@@ -104,26 +105,25 @@ export interface AutoSaveConfig {
 interface OwlSendNative {
   isDesktop: boolean;
   pickSaveDir: () => Promise<string | null>;
-  writeFolderFile: (arg: { destRoot: string; relativePath: string; bytes: Uint8Array }) => Promise<boolean>;
-  pickFolder?: () => Promise<{ folderName: string; entries: FolderEntry[] } | null>;
-  readFile?: (fullPath: string) => Promise<Uint8Array>;
+  // Destination root is the directory picked via pickSaveDir() in the main
+  // process; the renderer only supplies the relative path and bytes.
+  writeFolderFile: (arg: { relativePath: string; bytes: Uint8Array }) => Promise<boolean>;
   // This machine's name, used as the default label when pairing.
   deviceName?: () => Promise<{ name: string; platform: string }>;
-  // Auto-save (desktop-local config)
+  // Auto-save (desktop-local config). The directory is chosen only through the
+  // native dialog; autoSaveSet only toggles the switch.
   autoSaveGet?: () => Promise<AutoSaveConfig>;
-  autoSaveSet?: (patch: Partial<AutoSaveConfig>) => Promise<AutoSaveConfig>;
+  autoSaveSet?: (patch: { enabled?: boolean }) => Promise<AutoSaveConfig>;
   autoSavePickDir?: () => Promise<AutoSaveConfig>;
   autoSaveFile?: (arg: {
     name: string;
     bytes: Uint8Array;
-    fromContact: boolean;
   }) => Promise<{ saved: boolean; path?: string }>;
   autoSaveFolder?: (arg: {
     folderName: string;
     files: { relativePath: string; bytes: Uint8Array }[];
-    fromContact: boolean;
   }) => Promise<{ saved: boolean; path?: string }>;
-  showInFolder?: (fullPath: string) => Promise<void>;
+  showInFolder?: (fullPath: string) => Promise<boolean>;
 }
 declare global {
   interface Window {
@@ -140,6 +140,27 @@ export const canSaveFolder =
 function baseName(path: string): string {
   const parts = path.split("/").filter(Boolean);
   return parts[parts.length - 1] ?? path;
+}
+
+// Split a sender-supplied relative path into safe path segments. Rejects
+// absolute paths, drive letters, NUL/control characters, and empty, "." or
+// ".." segments — the manifest comes from the remote peer.
+export function safeRelativeParts(relativePath: string): string[] | null {
+  if (typeof relativePath !== "string" || relativePath.length === 0) return null;
+  if (relativePath.includes("\0")) return null;
+  if (/^[\\/]/.test(relativePath) || /^[a-zA-Z]:/.test(relativePath)) return null;
+  const parts = relativePath.split(/[\\/]/);
+  if (parts.length === 0) return null;
+  for (const part of parts) {
+    if (part === "" || part === "." || part === "..") return null;
+    if (/[\u0000-\u001f]/.test(part)) return null;
+  }
+  return parts;
+}
+
+function safeDownloadName(name: unknown): string {
+  const cleaned = (typeof name === "string" ? name : "").replace(/[\\/:*?"<>|\u0000-\u001f]/g, "_").trim();
+  return cleaned || "folder";
 }
 
 // --- Sending ---
@@ -401,7 +422,14 @@ export class FileReceiver {
 
   handleMessage(data: string | ArrayBuffer): void {
     if (typeof data === "string") {
-      this.handleControl(JSON.parse(data) as DataChannelMessage);
+      let message: DataChannelMessage;
+      try {
+        message = JSON.parse(data) as DataChannelMessage;
+      } catch {
+        return; // malformed control frame from the peer — ignore
+      }
+      if (!message || typeof message !== "object") return;
+      this.handleControl(message);
     } else {
       this.handleChunk(data);
     }
@@ -410,13 +438,24 @@ export class FileReceiver {
   private handleControl(message: DataChannelMessage): void {
     switch (message.type) {
       case "manifest": {
-        const entryById = new Map(message.entries.map((e) => [e.id, { relativePath: e.relativePath, size: e.size }]));
+        if (!Array.isArray(message.entries)) break;
+        const entries = message.entries.filter(
+          (e) =>
+            e &&
+            typeof e === "object" &&
+            typeof e.id === "string" &&
+            typeof e.relativePath === "string" &&
+            typeof e.size === "number" &&
+            Number.isFinite(e.size) &&
+            e.size >= 0,
+        );
+        const entryById = new Map(entries.map((e) => [e.id, { relativePath: e.relativePath, size: e.size }]));
         this.folder = {
           folderId: crypto.randomUUID(),
-          folderName: message.folderName,
+          folderName: typeof message.folderName === "string" ? message.folderName : "folder",
           entryById,
-          totalFiles: message.entries.length,
-          totalBytes: message.entries.reduce((s, e) => s + e.size, 0),
+          totalFiles: entries.length,
+          totalBytes: entries.reduce((s, e) => s + e.size, 0),
           bytesReceived: 0,
           filesDone: 0,
           blobs: new Map(),
@@ -426,16 +465,25 @@ export class FileReceiver {
           folderName: this.folder.folderName,
           totalFiles: this.folder.totalFiles,
           totalBytes: this.folder.totalBytes,
-          entries: message.entries,
+          entries,
         });
         break;
       }
       case "file-start": {
+        if (
+          typeof message.id !== "string" ||
+          typeof message.name !== "string" ||
+          typeof message.size !== "number" ||
+          !Number.isFinite(message.size) ||
+          message.size < 0
+        ) {
+          break;
+        }
         const isFolderFile = Boolean(this.folder && this.folder.entryById.has(message.id));
         const rec: InProgressFile = {
           name: message.name,
           size: message.size,
-          mimeType: message.mimeType,
+          mimeType: typeof message.mimeType === "string" ? message.mimeType : "application/octet-stream",
           chunks: [],
           received: 0,
           writeChain: Promise.resolve(),
@@ -483,11 +531,13 @@ export class FileReceiver {
         break;
       }
       case "chunk":
-        this.pendingChunkFileId = message.id;
-        this.pendingChunkSeq = message.seq;
+        if (typeof message.id === "string" && Number.isInteger(message.seq) && message.seq >= 0) {
+          this.pendingChunkFileId = message.id;
+          this.pendingChunkSeq = message.seq;
+        }
         break;
       case "file-end":
-        this.finishFile(message.id);
+        if (typeof message.id === "string") this.finishFile(message.id);
         break;
     }
   }
@@ -588,7 +638,7 @@ export class FileReceiver {
       return;
     }
 
-    this.deliverBlob(id, file, new Blob(file.chunks, { type: file.mimeType }));
+    this.deliverBlob(id, file, new Blob(file.chunks, { type: sanitizeBlobMime(file.mimeType) }));
   }
 
   private async finishAsyncFile(id: string, file: InProgressFile): Promise<void> {
@@ -600,10 +650,10 @@ export class FileReceiver {
       if (file.writer) {
         const writer = await file.writer;
         await writer.finalize();
-        blob = await writer.getFile(file.mimeType); // disk-backed, streams on download
+        blob = await writer.getFile(sanitizeBlobMime(file.mimeType)); // disk-backed, streams on download
         writer.close();
       } else {
-        blob = new Blob(file.chunks, { type: file.mimeType });
+        blob = new Blob(file.chunks, { type: sanitizeBlobMime(file.mimeType) });
       }
       this.deliverBlob(id, file, blob);
     } catch {
@@ -658,15 +708,18 @@ export async function saveFolderToDisk(folder: IncomingFolder): Promise<void> {
     const destRoot = await window.owlsend.pickSaveDir();
     if (!destRoot) return;
     for (const f of folder.files) {
+      const parts = safeRelativeParts(f.relativePath);
+      if (!parts) continue;
       const bytes = new Uint8Array(await f.blob.arrayBuffer());
-      await window.owlsend.writeFolderFile({ destRoot, relativePath: f.relativePath, bytes });
+      await window.owlsend.writeFolderFile({ relativePath: parts.join("/"), bytes });
     }
     return;
   }
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const root: any = await (window as any).showDirectoryPicker();
   for (const f of folder.files) {
-    const parts = f.relativePath.split("/").filter(Boolean);
+    const parts = safeRelativeParts(f.relativePath);
+    if (!parts) continue;
     const fileName = parts.pop()!;
     let dir = root;
     for (const part of parts) dir = await dir.getDirectoryHandle(part, { create: true });
@@ -681,7 +734,9 @@ export async function saveFolderToDisk(folder: IncomingFolder): Promise<void> {
 export async function downloadFolderAsZip(folder: IncomingFolder): Promise<void> {
   const entries: Record<string, Uint8Array> = {};
   for (const f of folder.files) {
-    entries[f.relativePath] = new Uint8Array(await f.blob.arrayBuffer());
+    const parts = safeRelativeParts(f.relativePath);
+    if (!parts) continue; // never let a manifest escape the archive root
+    entries[parts.join("/")] = new Uint8Array(await f.blob.arrayBuffer());
   }
   const data = await new Promise<Uint8Array>((resolve, reject) => {
     zip(entries, { level: 0 }, (err, out) => (err ? reject(err) : resolve(out)));
@@ -690,7 +745,7 @@ export async function downloadFolderAsZip(folder: IncomingFolder): Promise<void>
   const url = URL.createObjectURL(blob);
   const a = document.createElement("a");
   a.href = url;
-  a.download = `${folder.folderName || "folder"}.zip`;
+  a.download = `${safeDownloadName(folder.folderName || "folder")}.zip`;
   a.click();
   setTimeout(() => URL.revokeObjectURL(url), 4000);
 }

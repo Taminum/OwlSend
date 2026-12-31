@@ -63,13 +63,9 @@ export function ContactSendList({
     e.target.value = "";
   }
 
-  async function pickFolderFor(userId: string) {
-    const native = typeof window !== "undefined" ? window.owlsend : undefined;
-    if (native?.isDesktop && native.pickFolder) {
-      const sel = await native.pickFolder();
-      if (sel?.entries?.length) sendFolderToContact(userId, sel.folderName, sel.entries);
-      return;
-    }
+  function pickFolderFor(userId: string) {
+    // <input webkitdirectory> works in Electron's Chromium too, so the same
+    // folder picker is used on web and desktop (no native folder IPC needed).
     targetRef.current = userId;
     folderInputRef.current?.click();
   }
@@ -152,7 +148,7 @@ export function ContactSendList({
                           disabled={callStatus === "connecting"}
                           title="Pick a folder — no code needed"
                           aria-label="Pick a folder"
-                          onClick={() => void pickFolderFor(c.user.id)}
+                          onClick={() => pickFolderFor(c.user.id)}
                         >
                           <FolderIcon size={16} />
                         </button>

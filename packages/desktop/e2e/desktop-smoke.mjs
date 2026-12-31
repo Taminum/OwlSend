@@ -23,6 +23,7 @@ async function main() {
     env: { ...process.env, OWLSEND_URL: "http://localhost:5173" },
   });
   const destRoot = mkdtempSync(join(tmpdir(), "owlsend-native-"));
+  const escapeName = `owlsend-escape-${process.pid}.txt`;
   try {
     const win = await app.firstWindow();
     await win.waitForLoadState("domcontentloaded");
@@ -34,14 +35,29 @@ async function main() {
     const isDesktop = await win.evaluate(() => Boolean(window.owlsend && window.owlsend.isDesktop));
     check("native API exposed to renderer (window.owlsend)", isDesktop);
 
+    const deadIpc = await win.evaluate(
+      () =>
+        typeof window.owlsend.readFile === "undefined" &&
+        typeof window.owlsend.notify === "undefined" &&
+        typeof window.owlsend.pickFolder === "undefined",
+    );
+    check("dead IPC (readFile/notify/pickFolder) removed", deadIpc);
+
+    // The destination root comes from the native dialog (stubbed here), not
+    // from the renderer.
+    await app.evaluate(({ dialog }, dir) => {
+      dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [dir] });
+    }, destRoot);
+
     // Native folder write: renderer -> IPC -> fs, with a nested relativePath and
-    // subdirectory creation. destRoot is supplied directly (no dialog needed).
+    // subdirectory creation.
     const bytes = Array.from(new TextEncoder().encode("hello native folder"));
     await win.evaluate(
-      async ({ destRoot, bytes }) => {
-        await window.owlsend.writeFolderFile({ destRoot, relativePath: "myfolder/sub/deep.txt", bytes });
+      async ({ bytes }) => {
+        await window.owlsend.pickSaveDir();
+        await window.owlsend.writeFolderFile({ relativePath: "myfolder/sub/deep.txt", bytes });
       },
-      { destRoot, bytes },
+      { bytes },
     );
 
     const written = join(destRoot, "myfolder", "sub", "deep.txt");
@@ -50,6 +66,20 @@ async function main() {
       "native file content correct",
       existsSync(written) && readFileSync(written, "utf8") === "hello native folder",
     );
+
+    const rejected = await win.evaluate(
+      async ({ bytes, escapeName }) => {
+        try {
+          await window.owlsend.writeFolderFile({ relativePath: `../${escapeName}`, bytes });
+          return false;
+        } catch {
+          return true;
+        }
+      },
+      { bytes, escapeName },
+    );
+    check("traversal path rejected", rejected);
+    check("escaped file not created", !existsSync(join(tmpdir(), escapeName)));
   } finally {
     await app.close();
     rmSync(destRoot, { recursive: true, force: true });

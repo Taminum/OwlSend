@@ -3,26 +3,10 @@ import type { Transfer } from "../transfers";
 import { formatBytes } from "../format";
 import { XIcon, CopyIcon, CheckIcon, ReceiveIcon } from "../icons";
 import { onFileDragStart } from "../dragOut";
+import { detectPreviewKind, type PreviewKind } from "../previewKind";
 
-const TEXT_EXT = /\.(txt|md|markdown|json|csv|log|xml|ya?ml|ini|conf|sh|js|ts|css|html?)$/i;
-
-type Kind = "image" | "video" | "audio" | "text" | "pdf" | "none";
-
-function kindOf(t: Transfer): Kind {
-  const mime = (t.mimeType ?? "").toLowerCase();
-  const name = t.name.toLowerCase();
-  // SVG is effectively active content — it can carry an embedded <script> — so
-  // it is never rendered as an image/preview despite the image/* MIME type.
-  if (mime === "image/svg+xml" || name.endsWith(".svg")) return "none";
-  if (mime.startsWith("image/")) return "image";
-  if (mime.startsWith("video/")) return "video";
-  if (mime.startsWith("audio/")) return "audio";
-  if (mime === "application/pdf" || name.endsWith(".pdf")) return "pdf";
-  // Text renders as escaped plain text (never dangerouslySetInnerHTML), so
-  // even .html here is shown as source, not executed.
-  if (mime.startsWith("text/") || TEXT_EXT.test(name)) return "text";
-  return "none";
-}
+const MAX_TEXT_PREVIEW_BYTES = 1024 * 1024;
+const HEAD_SNIFF_BYTES = 4096;
 
 // Re-encode any image blob to PNG (via a canvas), the format the clipboard
 // accepts most reliably across browsers.
@@ -47,7 +31,7 @@ function toPng(blob: Blob): Promise<Blob> {
 }
 
 export function FilePreview({ transfer, onClose }: { transfer: Transfer; onClose: () => void }) {
-  const kind = kindOf(transfer);
+  const [kind, setKind] = useState<PreviewKind | "loading">("loading");
   const [text, setText] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
 
@@ -58,13 +42,36 @@ export function FilePreview({ transfer, onClose }: { transfer: Transfer; onClose
   }, [onClose]);
 
   useEffect(() => {
-    if (kind === "text" && transfer.url) {
-      fetch(transfer.url)
-        .then((r) => r.text())
-        .then(setText)
-        .catch(() => setText("(could not read file)"));
+    let cancelled = false;
+    setKind("loading");
+    setText(null);
+    if (!transfer.url) {
+      setKind("none");
+      return;
     }
-  }, [kind, transfer.url]);
+    void (async () => {
+      try {
+        const res = await fetch(transfer.url!);
+        if (!res.ok) throw new Error("fetch failed");
+        const blob = await res.blob();
+        const head = new Uint8Array(await blob.slice(0, HEAD_SNIFF_BYTES).arrayBuffer());
+        const detected = detectPreviewKind(transfer.mimeType, transfer.name, head);
+        if (cancelled) return;
+        setKind(detected);
+        if (detected === "text") {
+          const preview = await blob.slice(0, MAX_TEXT_PREVIEW_BYTES).text();
+          if (!cancelled) {
+            setText(blob.size > MAX_TEXT_PREVIEW_BYTES ? `${preview}\n…` : preview);
+          }
+        }
+      } catch {
+        if (!cancelled) setKind("none");
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [transfer.url, transfer.mimeType, transfer.name]);
 
   function copyText() {
     if (text == null) return;
@@ -128,6 +135,11 @@ export function FilePreview({ transfer, onClose }: { transfer: Transfer; onClose
         </div>
 
         <div className="modal-body">
+          {kind === "loading" && (
+            <div className="preview-loading">
+              <p className="muted">Loading…</p>
+            </div>
+          )}
           {kind === "image" && transfer.url && (
             <img
               className="preview-image"
@@ -144,7 +156,13 @@ export function FilePreview({ transfer, onClose }: { transfer: Transfer; onClose
             <audio className="preview-media preview-audio" src={transfer.url} controls />
           )}
           {kind === "pdf" && transfer.url && (
-            <iframe className="preview-pdf" src={transfer.url} title={transfer.name} />
+            <iframe
+              className="preview-pdf"
+              src={transfer.url}
+              title={transfer.name}
+              sandbox=""
+              referrerPolicy="no-referrer"
+            />
           )}
           {kind === "text" && <pre className="preview-text">{text ?? "Loading…"}</pre>}
           {kind === "none" && (

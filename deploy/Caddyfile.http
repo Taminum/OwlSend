@@ -5,6 +5,15 @@
 :80 {
 	encode gzip
 
+	# Same security headers as the TLS Caddyfile (HSTS belongs to the proxy that
+	# terminates TLS, so it is set there rather than here).
+	header {
+		Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; media-src 'self' blob:; font-src 'self'; connect-src 'self' blob: ws: wss: http://localhost:8081 http://127.0.0.1:8081; frame-src blob:; worker-src 'self' blob:; manifest-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'"
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "no-referrer"
+		X-Frame-Options "DENY"
+	}
+
 	# One origin: /api and /ws are same-site with the app so the SameSite=Lax
 	# session cookie is attached. handle_path strips /api so the API sees its
 	# own routes.

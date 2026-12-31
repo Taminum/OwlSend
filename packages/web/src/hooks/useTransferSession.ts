@@ -32,6 +32,18 @@ export function useTransferSession(onComplete?: (t: CompletedTransfer) => void) 
   // Per-transfer rolling-window speed trackers, for the live speed + ETA + sparkline.
   const trackerRef = useRef<Map<string, SpeedTracker>>(new Map());
 
+  // Blob URLs for received files; revoked on reset/unmount.
+  const objectUrlsRef = useRef<Set<string>>(new Set());
+  const trackObjectUrl = useCallback((blob: Blob) => {
+    const url = URL.createObjectURL(blob);
+    objectUrlsRef.current.add(url);
+    return url;
+  }, []);
+  const revokeObjectUrls = useCallback(() => {
+    for (const url of objectUrlsRef.current) URL.revokeObjectURL(url);
+    objectUrlsRef.current.clear();
+  }, []);
+
   const upsert = useCallback((id: string, update: Partial<Transfer> & Pick<Transfer, "id">) => {
     // Sample the tracker outside the state updater (it mutates), then fold the
     // smoothed rate/ETA/history into the transfer.
@@ -159,7 +171,7 @@ export function useTransferSession(onComplete?: (t: CompletedTransfer) => void) 
       peer.onReceiveProgress = ({ id, received, total }) =>
         upsert(id, { id, transferred: received, size: total, direction: "receive" });
       peer.onIncomingFile = (file) => {
-        const url = URL.createObjectURL(file.blob);
+        const url = trackObjectUrl(file.blob);
         upsert(file.id, {
           id: file.id,
           name: file.name,
@@ -232,7 +244,7 @@ export function useTransferSession(onComplete?: (t: CompletedTransfer) => void) 
       peerRef.current = peer;
     }
     return peerRef.current;
-  }, [upsert]);
+  }, [upsert, trackObjectUrl]);
 
   const createRoom = useCallback(
     async (burnAfterRead = false) => {
@@ -280,13 +292,20 @@ export function useTransferSession(onComplete?: (t: CompletedTransfer) => void) 
     peerRef.current = null;
     activeFolder.current = null;
     trackerRef.current.clear();
+    revokeObjectUrls();
     setConnected(false);
     setTransfers([]);
     setFolders([]);
     setError(null);
-  }, []);
+  }, [revokeObjectUrls]);
 
-  useEffect(() => () => peerRef.current?.close(), []);
+  useEffect(
+    () => () => {
+      peerRef.current?.close();
+      revokeObjectUrls();
+    },
+    [revokeObjectUrls],
+  );
 
   // Set the E2EE passphrase (never transmitted). Applies to the live peer and
   // is remembered for a peer created later.
