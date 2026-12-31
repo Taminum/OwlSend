@@ -238,7 +238,8 @@ jobs:
           PORT=18081 node packages/api/dist/server.js > /tmp/api.log 2>&1 &
           PORT=18080 API_INTERNAL_URL=http://127.0.0.1:18081 node packages/signaling/dist/server.js > /tmp/signaling.log 2>&1 &
           # Vite dev server: exposes the dev-only __peer hooks used by reconnect-resume.mjs.
-          pnpm --filter @owlsend/web exec vite --host 127.0.0.1 --port 15173 --strictPort > /tmp/web.log 2>&1 &
+          # NODE_ENV must be development here (the step exports production for the servers).
+          NODE_ENV=development pnpm --filter @owlsend/web exec vite --host 127.0.0.1 --port 15173 --strictPort > /tmp/web.log 2>&1 &
 
           for i in $(seq 1 30); do
             if curl -fsS http://127.0.0.1:18081/health >/dev/null 2>&1; then break; fi
