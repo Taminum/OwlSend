@@ -3,6 +3,7 @@ import type { Transfer } from "../transfers";
 import { formatBytes } from "../format";
 import { XIcon, CopyIcon, CheckIcon, ReceiveIcon } from "../icons";
 import { onFileDragStart } from "../dragOut";
+import { DownloadLink } from "./DownloadLink";
 import { detectPreviewKind, type PreviewKind } from "../previewKind";
 
 const MAX_TEXT_PREVIEW_BYTES = 1024 * 1024;
@@ -33,7 +34,9 @@ function toPng(blob: Blob): Promise<Blob> {
 export function FilePreview({ transfer, onClose }: { transfer: Transfer; onClose: () => void }) {
   const [kind, setKind] = useState<PreviewKind | "loading">("loading");
   const [text, setText] = useState<string | null>(null);
+  const [mediaUrl, setMediaUrl] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
+  const blob = transfer.blob;
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => e.key === "Escape" && onClose();
@@ -45,15 +48,12 @@ export function FilePreview({ transfer, onClose }: { transfer: Transfer; onClose
     let cancelled = false;
     setKind("loading");
     setText(null);
-    if (!transfer.url) {
+    if (!blob) {
       setKind("none");
       return;
     }
     void (async () => {
       try {
-        const res = await fetch(transfer.url!);
-        if (!res.ok) throw new Error("fetch failed");
-        const blob = await res.blob();
         const head = new Uint8Array(await blob.slice(0, HEAD_SNIFF_BYTES).arrayBuffer());
         const detected = detectPreviewKind(transfer.mimeType, transfer.name, head);
         if (cancelled) return;
@@ -71,7 +71,21 @@ export function FilePreview({ transfer, onClose }: { transfer: Transfer; onClose
     return () => {
       cancelled = true;
     };
-  }, [transfer.url, transfer.mimeType, transfer.name]);
+  }, [blob, transfer.mimeType, transfer.name]);
+
+  // Media/PDF previews need an object URL; mint it only while this modal is
+  // open and revoke it on close/change so URLs never accumulate.
+  useEffect(() => {
+    if (!blob || !(kind === "image" || kind === "video" || kind === "audio" || kind === "pdf")) {
+      setMediaUrl(null);
+      return;
+    }
+    const url = URL.createObjectURL(blob);
+    setMediaUrl(url);
+    return () => {
+      URL.revokeObjectURL(url);
+    };
+  }, [blob, kind]);
 
   function copyText() {
     if (text == null) return;
@@ -84,9 +98,8 @@ export function FilePreview({ transfer, onClose }: { transfer: Transfer; onClose
     kind === "image" && typeof ClipboardItem !== "undefined" && !!navigator.clipboard?.write;
 
   async function copyImage() {
-    if (!transfer.url) return;
+    if (!blob) return;
     try {
-      const blob = await (await fetch(transfer.url)).blob();
       // The clipboard is picky about image types; re-encode to PNG for reliability.
       const png = blob.type === "image/png" ? blob : await toPng(blob);
       await navigator.clipboard.write([new ClipboardItem({ "image/png": png })]);
@@ -116,17 +129,17 @@ export function FilePreview({ transfer, onClose }: { transfer: Transfer; onClose
                 {copied ? <CheckIcon size={14} /> : <CopyIcon size={14} />} Copy
               </button>
             )}
-            {transfer.url && (
-              <a
+            {blob && (
+              <DownloadLink
                 className="btn btn-ghost btn-sm"
-                href={transfer.url}
-                download={transfer.name}
+                blob={blob}
+                name={transfer.name}
                 title="Download (or drag me to a folder)"
                 draggable
                 onDragStart={(e) => onFileDragStart(e, transfer)}
               >
                 <ReceiveIcon size={14} /> Download
-              </a>
+              </DownloadLink>
             )}
             <button className="icon-btn" onClick={onClose} title="Close">
               <XIcon size={18} />
@@ -140,25 +153,25 @@ export function FilePreview({ transfer, onClose }: { transfer: Transfer; onClose
               <p className="muted">Loading…</p>
             </div>
           )}
-          {kind === "image" && transfer.url && (
+          {kind === "image" && mediaUrl && (
             <img
               className="preview-image"
-              src={transfer.url}
+              src={mediaUrl}
               alt={transfer.name}
               draggable
               onDragStart={(e) => onFileDragStart(e, transfer)}
             />
           )}
-          {kind === "video" && transfer.url && (
-            <video className="preview-media" src={transfer.url} controls />
+          {kind === "video" && mediaUrl && (
+            <video className="preview-media" src={mediaUrl} controls />
           )}
-          {kind === "audio" && transfer.url && (
-            <audio className="preview-media preview-audio" src={transfer.url} controls />
+          {kind === "audio" && mediaUrl && (
+            <audio className="preview-media preview-audio" src={mediaUrl} controls />
           )}
-          {kind === "pdf" && transfer.url && (
+          {kind === "pdf" && mediaUrl && (
             <iframe
               className="preview-pdf"
-              src={transfer.url}
+              src={mediaUrl}
               title={transfer.name}
               sandbox=""
               referrerPolicy="no-referrer"

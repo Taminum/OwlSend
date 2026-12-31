@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { isValidRoomCode } from "@owlsend/shared";
 import type { CompletedTransfer, Transfer } from "../transfers";
 import { useTransferSession } from "../hooks/useTransferSession";
-import { canSaveFolder } from "../fileTransfer";
+import { canPickSaveFile, canSaveFolder, receiveSinkInfo, saveFileToDisk } from "../fileTransfer";
 import { formatBytes } from "../format";
 import { FileIcon, ReceiveIcon } from "../icons";
 import { FilePreview } from "./FilePreview";
@@ -13,9 +13,11 @@ import { useTransferTitle } from "../transferTitle";
 import { onFileDragStart } from "../dragOut";
 import { QrScannerModal } from "./QrScannerModal";
 import { CameraIcon } from "../icons";
+import { DownloadLink } from "./DownloadLink";
 
 export function ReceiveView({ onComplete }: { onComplete?: (t: CompletedTransfer) => void }) {
-  const { connected, connectionType, transfers, folders, error, joinRoom, setPassphrase } = useTransferSession(onComplete);
+  const { connected, connectionType, transfers, folders, error, joinRoom, setPassphrase, cancelTransfer, clearTransfers } =
+    useTransferSession(onComplete);
   const [code, setCode] = useState("");
   const [passphrase, setPassphraseInput] = useState("");
   const [scanning, setScanning] = useState(false);
@@ -26,7 +28,9 @@ export function ReceiveView({ onComplete }: { onComplete?: (t: CompletedTransfer
 
   // Keep the screen awake + show progress in the tab title while receiving.
   // (Computed here, before any early return, so the hooks run every render.)
-  const rxInFlight = transfers.filter((t) => t.direction === "receive" && t.size > 0 && t.transferred < t.size);
+  const rxInFlight = transfers.filter(
+    (t) => t.direction === "receive" && !t.failed && !t.canceled && !t.blob && !t.savedPath,
+  );
   const rxTotal = rxInFlight.reduce((s, t) => s + t.size, 0);
   const rxDone = rxInFlight.reduce((s, t) => s + t.transferred, 0);
   useWakeLock(rxInFlight.length > 0);
@@ -138,7 +142,8 @@ export function ReceiveView({ onComplete }: { onComplete?: (t: CompletedTransfer
   const received = transfers.filter((t) => t.direction === "receive");
   const receivedFolders = folders.filter((f) => f.direction === "receive");
   const receiving =
-    received.some((t) => t.transferred < t.size) || receivedFolders.some((f) => !f.done);
+    received.some((t) => !t.failed && !t.canceled && !t.blob && !t.savedPath) ||
+    receivedFolders.some((f) => !f.done && !f.failed && !f.canceled);
   const beamState = !connected ? "waiting" : receiving ? "transferring" : "connected";
   return (
     <div className="view">
@@ -156,13 +161,25 @@ export function ReceiveView({ onComplete }: { onComplete?: (t: CompletedTransfer
           </div>
         )}
         {error && <p className="error" style={{ marginBottom: 0, textAlign: "center" }}>{error}</p>}
+        {receiving && (
+          <div className="status-line" style={{ justifyContent: "center", paddingTop: 8 }}>
+            <button className="btn btn-ghost btn-sm" onClick={() => cancelTransfer()}>
+              Cancel transfer
+            </button>
+          </div>
+        )}
+        {receiving && (
+          <p className="muted" style={{ margin: "6px 0 0", textAlign: "center", fontSize: 12 }}>
+            {receiveSinkInfo().label}
+          </p>
+        )}
       </div>
 
       {receivedFolders.length > 0 && (
         <div className="card">
           <div className="panel-title">Received folders</div>
           <p className="muted" style={{ marginTop: -6, marginBottom: 12 }}>
-            {canSaveFolder
+            {canSaveFolder()
               ? "Save the real folder tree to disk, or download it as a .zip."
               : "This browser can't write folders, so folders download as a .zip."}
           </p>
@@ -180,13 +197,22 @@ export function ReceiveView({ onComplete }: { onComplete?: (t: CompletedTransfer
           <ul className="file-list">
             {received.map((t) => {
               const pct = t.size ? Math.round((t.transferred / t.size) * 100) : 0;
-              const done = pct >= 100;
+              const done = Boolean(t.blob || t.savedPath) && !t.failed && !t.canceled;
+              const statusText = t.failed
+                ? t.canceled
+                  ? "Canceled"
+                  : `Failed${t.reason ? ` — ${t.reason}` : ""}`
+                : done
+                  ? `${t.savedPath ? "Saved to disk" : formatBytes(t.size)}${
+                      t.verified ? " · ✓ verified" : t.legacy ? " · legacy (unverified)" : ""
+                    }`
+                  : `${pct}%`;
               return (
                 <li key={t.id} className="file-row">
                   <FileIcon size={18} className="file-icon" />
                   <span className="file-meta">
                     <span className="file-name">
-                      {done && t.url ? (
+                      {done && t.blob ? (
                         <button className="linklike" onClick={() => setPreview(t)}>
                           {t.name}
                         </button>
@@ -194,24 +220,51 @@ export function ReceiveView({ onComplete }: { onComplete?: (t: CompletedTransfer
                         t.name
                       )}
                     </span>
-                    <span className="file-sub">{done ? formatBytes(t.size) : `${pct}%`}</span>
+                    <span className={`file-sub${t.failed ? " failed-tag" : ""}`}>{statusText}</span>
                   </span>
-                  {done && t.url && (
-                    <a
-                      className="file-action"
-                      href={t.url}
-                      download={t.name}
-                      title="Download (or drag me to a folder)"
-                      draggable
-                      onDragStart={(e) => onFileDragStart(e, t)}
+                  {done && t.savedPath && (
+                    <button
+                      className="btn btn-primary btn-sm"
+                      onClick={() => void window.owlsend?.showInFolder?.(t.savedPath!)}
+                      title={t.savedPath}
                     >
-                      <ReceiveIcon size={18} />
-                    </a>
+                      Show in folder
+                    </button>
+                  )}
+                  {done && t.blob && (
+                    <>
+                      {canPickSaveFile() && (
+                        <button
+                          className="btn btn-ghost btn-sm"
+                          title="Save to a location on disk"
+                          onClick={() => void saveFileToDisk(t.blob!, t.name)}
+                        >
+                          Save…
+                        </button>
+                      )}
+                      <DownloadLink
+                        className="file-action"
+                        blob={t.blob}
+                        name={t.name}
+                        title="Download (or drag me to a folder)"
+                        draggable
+                        onDragStart={(e) => onFileDragStart(e, t)}
+                      >
+                        <ReceiveIcon size={18} />
+                      </DownloadLink>
+                    </>
                   )}
                 </li>
               );
             })}
           </ul>
+        </div>
+      )}
+      {!receiving && (received.length > 0 || receivedFolders.length > 0) && (
+        <div style={{ display: "flex", justifyContent: "flex-end" }}>
+          <button className="btn btn-ghost btn-sm" onClick={() => { setPreview(null); clearTransfers(); }}>
+            Clear received
+          </button>
         </div>
       )}
       {preview && <FilePreview transfer={preview} onClose={() => setPreview(null)} />}

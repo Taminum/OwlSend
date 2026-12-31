@@ -18,7 +18,7 @@ export function FolderRow({ folder }: { folder: FolderTransfer }) {
       : folder.done
         ? 100
         : 0;
-  const done = folder.done && !folder.failed;
+  const done = folder.done && !folder.failed && !folder.canceled;
   const canReceiveActions = done && folder.direction === "receive" && folder.incoming;
 
   async function save() {
@@ -44,8 +44,14 @@ export function FolderRow({ folder }: { folder: FolderTransfer }) {
           </span>
           <span className="file-sub">
             {folder.filesDone} of {folder.totalFiles} files ·{" "}
-            {folder.done ? formatBytes(folder.totalBytes) : `${formatBytes(folder.bytesTransferred)} / ${formatBytes(folder.totalBytes)}`}
-            {folder.failed && <span className="failed-tag"> · failed — {folder.reason}</span>}
+            {folder.done
+              ? `${folder.savedPath ? "Saved to disk" : formatBytes(folder.totalBytes)}${
+                  folder.verified ? " · ✓ verified" : folder.legacy ? " · legacy (unverified)" : ""
+                }`
+              : `${formatBytes(folder.bytesTransferred)} / ${formatBytes(folder.totalBytes)}`}
+            {folder.failed && (
+              <span className="failed-tag"> · {folder.canceled ? "canceled" : `failed — ${folder.reason}`}</span>
+            )}
           </span>
         </span>
         {hasTree && (
@@ -59,14 +65,26 @@ export function FolderRow({ folder }: { folder: FolderTransfer }) {
         )}
         {canReceiveActions && (
           <span className="row-actions">
-            {canSaveFolder && (
-              <button className="btn btn-ghost btn-sm" disabled={busy} onClick={() => void save()} title="Save the real folder tree to disk">
-                Save to folder
+            {folder.savedPath ? (
+              <button
+                className="btn btn-primary btn-sm"
+                onClick={() => void window.owlsend?.showInFolder?.(folder.savedPath!)}
+                title={folder.savedPath}
+              >
+                Show in folder
               </button>
+            ) : (
+              <>
+                {canSaveFolder() && (
+                  <button className="btn btn-ghost btn-sm" disabled={busy} onClick={() => void save()} title="Save the real folder tree to disk">
+                    Save to folder
+                  </button>
+                )}
+                <button className="btn btn-ghost btn-sm" onClick={() => void downloadFolderAsZip(folder.incoming!)}>
+                  Download .zip
+                </button>
+              </>
             )}
-            <button className="btn btn-ghost btn-sm" onClick={() => void downloadFolderAsZip(folder.incoming!)}>
-              Download .zip
-            </button>
           </span>
         )}
       </div>

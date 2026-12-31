@@ -7,13 +7,15 @@ import {
   useState,
   type ReactNode,
 } from "react";
-import type { CallFailureReason } from "@owlsend/shared";
+import { TRANSFER_LIMITS, type CallFailureReason } from "@owlsend/shared";
 import { PeerConnection, type ConnectionType } from "../peer";
 import type { FolderEntry } from "../fileTransfer";
 import { api } from "../api";
 import { useAuth } from "../auth/AuthContext";
+import { nativeStreamingAvailable, type AutoSaveConfig } from "../transfer/native";
+import { humanReason, TransferError } from "../transfer/errors";
 import {
-  failureReasonText,
+  transferReasonText,
   type Transfer,
   type FolderTransfer,
   type CompletedTransfer,
@@ -50,8 +52,13 @@ interface PresenceValue {
   queuedForOnline: Set<string>;
   // Folder transfers over the presence channel (contact or own device).
   folders: FolderTransfer[];
-  sendFolderToContact: (userId: string, folderName: string, entries: FolderEntry[]) => void;
-  sendFolderToDevice: (deviceId: string, folderName: string, entries: FolderEntry[]) => void;
+  sendFolderToContact: (userId: string, folderName: string, entries: FolderEntry[], dirs?: string[]) => void;
+  sendFolderToDevice: (deviceId: string, folderName: string, entries: FolderEntry[], dirs?: string[]) => void;
+  // Active transfer controls (contact/device channel).
+  paused: boolean;
+  cancelTransfer: () => boolean;
+  pauseTransfer: () => boolean;
+  resumeTransfer: () => boolean;
   clearCallError: () => void;
 }
 
@@ -76,7 +83,7 @@ export function PresenceProvider({ children, onTransferComplete }: Props) {
   const peerRef = useRef<PeerConnection | null>(null);
   const pendingFilesRef = useRef<File[]>([]);
   // A folder queued to send once the channel opens (mutually exclusive with files).
-  const pendingFolderRef = useRef<{ folderName: string; entries: FolderEntry[] } | null>(null);
+  const pendingFolderRef = useRef<{ folderName: string; entries: FolderEntry[]; dirs: string[] } | null>(null);
   const activeFolderRef = useRef<{
     folderId: string;
     folderName: string;
@@ -91,19 +98,15 @@ export function PresenceProvider({ children, onTransferComplete }: Props) {
   const activePeerKindRef = useRef<"contact" | "device" | null>(null);
   const counterpartUserId = () =>
     activePeerKindRef.current === "contact" ? activePeerRef.current : null;
-  // Object URLs handed to the UI for received files; revoked on logout/unmount
-  // so blobs don't stay pinned for the lifetime of the tab.
-  const objectUrlsRef = useRef<Set<string>>(new Set());
-  const trackObjectUrl = (blob: Blob) => {
-    const url = URL.createObjectURL(blob);
-    objectUrlsRef.current.add(url);
-    return url;
-  };
-  const revokeObjectUrls = () => {
-    for (const url of objectUrlsRef.current) URL.revokeObjectURL(url);
-    objectUrlsRef.current.clear();
-  };
-  const sentNamesRef = useRef<Map<string, string>>(new Map());
+  // Release callbacks for received artifacts (OPFS staging / native temp dirs);
+  // invoked on logout/unmount so staged bytes don't stay pinned.
+  const releasesRef = useRef<Set<() => Promise<void>>>(new Set());
+  const releaseAll = useCallback(() => {
+    const pending = [...releasesRef.current];
+    releasesRef.current.clear();
+    for (const release of pending) void release().catch(() => {});
+  }, []);
+  const autoSaveEnabledRef = useRef(false);
   const activeSendsRef = useRef<Map<string, { name: string; size: number; peerId: string | null }>>(
     new Map(),
   );
@@ -121,6 +124,9 @@ export function PresenceProvider({ children, onTransferComplete }: Props) {
   // Set right before we place the next call, so the resulting teardown of the
   // previous (already-drained) channel isn't mistaken for a real disconnect.
   const transitioningRef = useRef(false);
+  // True when the current call's channel actually dropped (so the send promise
+  // rejection came from a disconnect, not from an open-channel receipt failure).
+  const disconnectedRef = useRef(false);
   const advanceRef = useRef<(fromOpenChannel: boolean) => void>(() => {});
   // "Send when online": files staged for a target that's currently offline, and
   // a ref-held flusher so the presence-update handlers (set up before the send
@@ -139,6 +145,7 @@ export function PresenceProvider({ children, onTransferComplete }: Props) {
   const [onlineContacts, setOnlineContacts] = useState<Set<string>>(new Set());
   const [onlineDevices, setOnlineDevices] = useState<Set<string>>(new Set());
   const [folders, setFolders] = useState<FolderTransfer[]>([]);
+  const [paused, setPaused] = useState(false);
 
   const upsertFolder = useCallback(
     (folderId: string, update: Partial<FolderTransfer> & Pick<FolderTransfer, "folderId">) => {
@@ -179,18 +186,37 @@ export function PresenceProvider({ children, onTransferComplete }: Props) {
       peerRef.current = null;
       activePeerRef.current = null;
       activePeerKindRef.current = null;
-      revokeObjectUrls();
+      releaseAll();
       setOnline(false);
       setOnlineContacts(new Set());
       setOnlineDevices(new Set());
       setFolders([]);
       setTransfers([]);
+      setPaused(false);
       return;
     }
 
     let cancelled = false;
     const peer = new PeerConnection();
     peerRef.current = peer;
+    if (import.meta.env.DEV || import.meta.env.VITE_TEST_HOOKS === "1") {
+      (window as unknown as { __peer?: PeerConnection }).__peer = peer;
+    }
+    peer.setAutoSaveConfig(autoSaveEnabledRef.current);
+
+    const native = typeof window !== "undefined" ? window.owlsend : undefined;
+    const applyAutoSave = (cfg: AutoSaveConfig | null | undefined) => {
+      if (cancelled || !cfg) return;
+      autoSaveEnabledRef.current = Boolean(cfg.enabled);
+      peer.setAutoSaveConfig(autoSaveEnabledRef.current);
+    };
+    const refreshAutoSave = () => {
+      if (!native?.autoSaveGet) return;
+      void native.autoSaveGet().then(applyAutoSave).catch(() => {});
+    };
+    refreshAutoSave();
+    const onAutoSaveChanged = () => refreshAutoSave();
+    window.addEventListener("owlsend-autosave", onAutoSaveChanged);
 
     peer.onAuthed = () => {
       if (!cancelled) setOnline(true);
@@ -230,6 +256,8 @@ export function PresenceProvider({ children, onTransferComplete }: Props) {
     };
     peer.onConnected = () => {
       setCallStatus("connected");
+      transitioningRef.current = false;
+      disconnectedRef.current = false;
       // Flush the queued folder or files now that the channel is open, then
       // advance the queue to the next target (if any).
       const folder = pendingFolderRef.current;
@@ -237,18 +265,23 @@ export function PresenceProvider({ children, onTransferComplete }: Props) {
       pendingFolderRef.current = null;
       pendingFilesRef.current = [];
       void (async () => {
+        let failed = false;
         if (folder) {
           try {
-            await peer.sendFolder(folder.folderName, folder.entries);
+            await peer.sendFolder(folder.folderName, folder.entries, folder.dirs);
           } catch (err) {
-            setCallError(String(err));
+            failed = true;
+            if (!(err instanceof TransferError && err.canceled)) {
+              setCallError((err as Error).message || String(err));
+            }
           }
-        } else {
-          for (const file of files) {
-            try {
-              await peer.sendFile(file);
-            } catch (err) {
-              setCallError(String(err));
+        } else if (files.length > 0) {
+          try {
+            await peer.sendFiles(files);
+          } catch (err) {
+            failed = true;
+            if (!(err instanceof TransferError && err.canceled)) {
+              setCallError((err as Error).message || String(err));
             }
           }
         }
@@ -257,8 +290,10 @@ export function PresenceProvider({ children, onTransferComplete }: Props) {
           // Capture the id before advancing: advanceRef mutates q.index, and a
           // lazy read inside the state updater would land on the wrong contact.
           const id = q.ids[q.index];
-          setContactSendState((p) => ({ ...p, [id]: "sent" }));
-          advanceRef.current(true);
+          setContactSendState((p) => ({ ...p, [id]: failed ? "failed" : "sent" }));
+          // If the channel itself dropped, onDisconnected already tore it down;
+          // there is no open channel to transition away from.
+          advanceRef.current(!disconnectedRef.current);
         }
       })();
     };
@@ -269,10 +304,13 @@ export function PresenceProvider({ children, onTransferComplete }: Props) {
         transitioningRef.current = false;
         return;
       }
+      disconnectedRef.current = true;
       setCallStatus("idle");
       // Any contact send still in flight failed — record it.
       const hadInFlight = activeSendsRef.current.size > 0;
+      const text = transferReasonText(reason);
       for (const [id, meta] of activeSendsRef.current) {
+        upsertTransfer(id, { id, failed: true, canceled: false, reason: text });
         completeRef.current?.({
           id,
           name: meta.name,
@@ -280,7 +318,7 @@ export function PresenceProvider({ children, onTransferComplete }: Props) {
           direction: "send",
           counterpartUserId: meta.peerId,
           status: "failed",
-          reason: failureReasonText(reason),
+          reason: text,
         });
       }
       activeSendsRef.current.clear();
@@ -288,7 +326,7 @@ export function PresenceProvider({ children, onTransferComplete }: Props) {
       const fm = activeFolderRef.current;
       if (fm) {
         activeFolderRef.current = null;
-        upsertFolder(fm.folderId, { folderId: fm.folderId, failed: true, reason: failureReasonText(reason) });
+        upsertFolder(fm.folderId, { folderId: fm.folderId, failed: true, canceled: false, reason: text });
         completeRef.current?.({
           id: fm.folderId,
           name: folderHistoryName(fm.folderName, fm.totalFiles),
@@ -296,9 +334,10 @@ export function PresenceProvider({ children, onTransferComplete }: Props) {
           direction: "send",
           counterpartUserId: fm.peerId,
           status: "failed",
-          reason: failureReasonText(reason),
+          reason: text,
         });
       }
+      setPaused(false);
       const hadFolder = fm !== null;
       activePeerRef.current = null;
       activePeerKindRef.current = null;
@@ -333,52 +372,106 @@ export function PresenceProvider({ children, onTransferComplete }: Props) {
     };
     peer.onError = (message) => setCallError(message);
     peer.onSendStart = ({ id, name, size }) => {
-      sentNamesRef.current.set(id, name);
       activeSendsRef.current.set(id, { name, size, peerId: counterpartUserId() });
       upsertTransfer(id, { id, name, size, direction: "send", transferred: 0 });
     };
     peer.onSendProgress = ({ id, sent, total }) => {
-      upsertTransfer(id, { id, transferred: sent });
-      if (sent >= total) {
-        activeSendsRef.current.delete(id);
+      upsertTransfer(id, { id, transferred: sent, size: total });
+    };
+    peer.onSendReceipt = (receipt) => {
+      const { id, name, size, ok } = receipt;
+      const meta = activeSendsRef.current.get(id);
+      const peerId = meta?.peerId ?? counterpartUserId();
+      activeSendsRef.current.delete(id);
+      if (ok) {
+        upsertTransfer(id, {
+          id,
+          name,
+          size,
+          direction: "send",
+          transferred: size,
+          verified: receipt.verified,
+          legacy: receipt.legacy,
+          failed: false,
+          canceled: false,
+          reason: undefined,
+        });
         completeRef.current?.({
           id,
-          name: sentNamesRef.current.get(id) ?? "file",
-          size: total,
+          name,
+          size,
           direction: "send",
-          counterpartUserId: counterpartUserId(),
+          counterpartUserId: peerId,
           status: "completed",
         });
-        sentNamesRef.current.delete(id);
+      } else {
+        const reason = transferReasonText(receipt.reason, receipt.canceled);
+        upsertTransfer(id, {
+          id,
+          name,
+          size,
+          direction: "send",
+          failed: true,
+          canceled: Boolean(receipt.canceled),
+          reason,
+        });
+        completeRef.current?.({
+          id,
+          name,
+          size,
+          direction: "send",
+          counterpartUserId: peerId,
+          status: "failed",
+          reason,
+        });
       }
+      setPaused(false);
     };
-    peer.onReceiveProgress = ({ id, received, total }) =>
-      upsertTransfer(id, { id, transferred: received, size: total, direction: "receive" });
+    peer.onReceiveProgress = ({ id, received, total, name }) =>
+      upsertTransfer(id, {
+        id,
+        transferred: received,
+        size: total,
+        direction: "receive",
+        ...(name ? { name } : {}),
+      });
     peer.onIncomingFile = (file) => {
-      const url = trackObjectUrl(file.blob);
+      if (file.release) releasesRef.current.add(file.release);
       upsertTransfer(file.id, {
         id: file.id,
         name: file.name,
         size: file.size,
         direction: "receive",
         transferred: file.size,
-        url,
+        blob: file.blob,
         mimeType: file.mimeType,
+        verified: file.verified,
+        legacy: file.legacy,
+        savedPath: file.savedPath,
+        release: file.release,
+        failed: false,
+        canceled: false,
+        reason: undefined,
       });
       // Desktop auto-save: this is the contact (presence) path, so it's eligible.
-      // The main process decides whether it's actually on; a native notification
-      // is shown there. We record the path so the UI can offer "Show in folder".
+      // New shells stream straight to disk during receive (savedPath is already
+      // set). An older shell without streaming IPC only gets a bounded fallback.
       const native = typeof window !== "undefined" ? window.owlsend : undefined;
-      if (native?.isDesktop && native.autoSaveFile) {
-        void (async () => {
-          try {
-            const bytes = new Uint8Array(await file.blob.arrayBuffer());
-            const res = await native.autoSaveFile!({ name: file.name, bytes });
-            if (res.saved && res.path) upsertTransfer(file.id, { id: file.id, savedPath: res.path });
-          } catch {
-            /* fall back to the in-app Save button */
-          }
-        })();
+      const blob = file.blob;
+      if (!file.savedPath && autoSaveEnabledRef.current && native?.isDesktop && blob) {
+        if (native.autoSaveFile && blob.size <= TRANSFER_LIMITS.maxInMemoryBytes) {
+          void (async () => {
+            try {
+              const bytes = new Uint8Array(await blob.arrayBuffer());
+              const res = await native.autoSaveFile!({ name: file.name, bytes });
+              if (res.saved && res.path) upsertTransfer(file.id, { id: file.id, savedPath: res.path });
+            } catch {
+              /* fall back to the in-app Save button */
+            }
+          })();
+        } else if (!nativeStreamingAvailable(native) && blob.size > TRANSFER_LIMITS.maxInMemoryBytes) {
+          setCallError(humanReason("desktop_outdated"));
+        }
       }
       completeRef.current?.({
         id: file.id,
@@ -410,31 +503,84 @@ export function PresenceProvider({ children, onTransferComplete }: Props) {
         };
       }
     };
-    peer.onFolderProgress = (p, direction) => {
-      const done = p.filesDone >= p.totalFiles;
+    peer.onFolderProgress = (p) => {
       upsertFolder(p.folderId, {
         folderId: p.folderId,
         filesDone: p.filesDone,
         bytesTransferred: p.bytesTransferred,
         totalFiles: p.totalFiles,
         totalBytes: p.totalBytes,
-        done,
       });
-      if (direction === "send" && done && activeFolderRef.current?.folderId === p.folderId) {
-        const meta = activeFolderRef.current;
-        activeFolderRef.current = null;
-        completeRef.current?.({
-          id: p.folderId,
-          name: folderHistoryName(meta.folderName, meta.totalFiles),
-          size: p.totalBytes,
+    };
+    peer.onFolderReceipt = (receipt) => {
+      const { folderId, folderName, ok } = receipt;
+      const meta = activeFolderRef.current?.folderId === folderId ? activeFolderRef.current : null;
+      if (meta) activeFolderRef.current = null;
+      const peerId = meta?.peerId ?? counterpartUserId();
+      if (ok) {
+        upsertFolder(folderId, {
+          folderId,
+          folderName,
           direction: "send",
-          counterpartUserId: meta.peerId,
+          filesDone: receipt.filesDone,
+          totalFiles: receipt.totalFiles,
+          bytesTransferred: receipt.bytesTransferred,
+          totalBytes: receipt.totalBytes,
+          done: true,
+          failed: false,
+          canceled: false,
+          reason: undefined,
+          verified: receipt.verified,
+          legacy: receipt.legacy,
+        });
+        completeRef.current?.({
+          id: folderId,
+          name: folderHistoryName(folderName, receipt.totalFiles),
+          size: receipt.totalBytes,
+          direction: "send",
+          counterpartUserId: peerId,
           status: "completed",
         });
+      } else {
+        const reason = transferReasonText(receipt.reason, receipt.canceled);
+        upsertFolder(folderId, {
+          folderId,
+          folderName,
+          direction: "send",
+          filesDone: receipt.filesDone,
+          totalFiles: receipt.totalFiles,
+          bytesTransferred: receipt.bytesTransferred,
+          totalBytes: receipt.totalBytes,
+          failed: true,
+          canceled: Boolean(receipt.canceled),
+          reason,
+        });
+        completeRef.current?.({
+          id: folderId,
+          name: folderHistoryName(folderName, receipt.totalFiles),
+          size: receipt.totalBytes,
+          direction: "send",
+          counterpartUserId: peerId,
+          status: "failed",
+          reason,
+        });
       }
+      setPaused(false);
     };
     peer.onIncomingFolder = (folder) => {
-      upsertFolder(folder.folderId, { folderId: folder.folderId, done: true, incoming: folder });
+      if (folder.release) releasesRef.current.add(folder.release);
+      upsertFolder(folder.folderId, {
+        folderId: folder.folderId,
+        folderName: folder.folderName,
+        done: true,
+        failed: false,
+        canceled: false,
+        reason: undefined,
+        incoming: folder,
+        verified: folder.verified,
+        legacy: folder.legacy,
+        savedPath: folder.savedPath,
+      });
       completeRef.current?.({
         id: folder.folderId,
         name: folderHistoryName(folder.folderName, folder.files.length),
@@ -443,28 +589,55 @@ export function PresenceProvider({ children, onTransferComplete }: Props) {
         counterpartUserId: counterpartUserId(),
         status: "completed",
       });
-      // Desktop auto-save: write the whole tree to the configured folder.
+      // Desktop auto-save: new shells streamed into the folder during receive
+      // (savedPath is set). An older shell only gets a bounded whole-tree fallback.
       const native = typeof window !== "undefined" ? window.owlsend : undefined;
-      if (native?.isDesktop && native.autoSaveFolder) {
-        void (async () => {
-          try {
-            const files = await Promise.all(
-              folder.files.map(async (f) => ({
-                relativePath: f.relativePath,
-                bytes: new Uint8Array(await f.blob.arrayBuffer()),
-              })),
-            );
-            const res = await native.autoSaveFolder!({
-              folderName: folder.folderName,
-              files,
-            });
-            if (res.saved && res.path) {
-              upsertFolder(folder.folderId, { folderId: folder.folderId, savedPath: res.path });
+      if (!folder.savedPath && autoSaveEnabledRef.current && native?.isDesktop && native.autoSaveFolder) {
+        const total = folder.files.reduce((n, f) => n + f.blob.size, 0);
+        if (total <= TRANSFER_LIMITS.maxInMemoryFolderBytes) {
+          void (async () => {
+            try {
+              const files = await Promise.all(
+                folder.files.map(async (f) => ({
+                  relativePath: f.relativePath,
+                  bytes: new Uint8Array(await f.blob.arrayBuffer()),
+                })),
+              );
+              const res = await native.autoSaveFolder!({
+                folderName: folder.folderName,
+                files,
+              });
+              if (res.saved && res.path) {
+                upsertFolder(folder.folderId, { folderId: folder.folderId, savedPath: res.path });
+              }
+            } catch {
+              /* fall back to the in-app Save/zip */
             }
-          } catch {
-            /* fall back to the in-app Save/zip */
-          }
-        })();
+          })();
+        } else if (!nativeStreamingAvailable(native)) {
+          setCallError(humanReason("desktop_outdated"));
+        }
+      }
+    };
+    peer.onReceiveAborted = (info) => {
+      const reason = transferReasonText(info.reason, info.canceled);
+      const ids = new Set(info.entryIds);
+      if (ids.size > 0) {
+        setTransfers((prev) =>
+          prev.map((t) =>
+            t.direction === "receive" && ids.has(t.id)
+              ? { ...t, failed: true, canceled: Boolean(info.canceled), reason }
+              : t,
+          ),
+        );
+      }
+      if (info.folderId) {
+        upsertFolder(info.folderId, {
+          folderId: info.folderId,
+          failed: true,
+          canceled: Boolean(info.canceled),
+          reason,
+        });
       }
     };
 
@@ -509,23 +682,22 @@ export function PresenceProvider({ children, onTransferComplete }: Props) {
     return () => {
       cancelled = true;
       if (reconnectTimer) clearTimeout(reconnectTimer);
+      window.removeEventListener("owlsend-autosave", onAutoSaveChanged);
       peer.close();
       peerRef.current = null;
       activePeerRef.current = null;
       activePeerKindRef.current = null;
-      revokeObjectUrls();
+      releaseAll();
       setOnline(false);
       setOnlineContacts(new Set());
       setOnlineDevices(new Set());
       setFolders([]);
       setTransfers([]);
+      setPaused(false);
       setCallStatus("idle");
       setActivePeerId(null);
     };
-  }, [user, upsertTransfer]);
-
-  // Revoke any remaining blob URLs when the provider unmounts.
-  useEffect(() => () => revokeObjectUrls(), []);
+  }, [user, upsertTransfer, upsertFolder, releaseAll]);
 
   // Place the call for the queue's current contact.
   const startCurrent = useCallback(() => {
@@ -537,6 +709,7 @@ export function PresenceProvider({ children, onTransferComplete }: Props) {
     setCallError(null);
     setConnectionType("unknown");
     pendingFilesRef.current = q.files;
+    disconnectedRef.current = false;
     activePeerRef.current = id;
     activePeerKindRef.current = q.kind;
     setActivePeerId(id);
@@ -644,10 +817,16 @@ export function PresenceProvider({ children, onTransferComplete }: Props) {
   // Folder send over the presence channel (one target at a time). The folder is
   // flushed from pendingFolderRef once the channel opens.
   const sendFolder = useCallback(
-    (kind: "contact" | "device", id: string, folderName: string, entries: FolderEntry[]) => {
+    (
+      kind: "contact" | "device",
+      id: string,
+      folderName: string,
+      entries: FolderEntry[],
+      dirs: string[] = [],
+    ) => {
       const peer = peerRef.current;
-      if (!peer || !online || entries.length === 0) return;
-      pendingFolderRef.current = { folderName, entries };
+      if (!peer || !online || (entries.length === 0 && dirs.length === 0)) return;
+      pendingFolderRef.current = { folderName, entries, dirs };
       queueRef.current = { ids: [id], files: [], index: 0, kind };
       setContactSendState({ [id]: "queued" });
       startCurrent();
@@ -655,15 +834,31 @@ export function PresenceProvider({ children, onTransferComplete }: Props) {
     [online, startCurrent],
   );
   const sendFolderToContact = useCallback(
-    (userId: string, folderName: string, entries: FolderEntry[]) =>
-      sendFolder("contact", userId, folderName, entries),
+    (userId: string, folderName: string, entries: FolderEntry[], dirs: string[] = []) =>
+      sendFolder("contact", userId, folderName, entries, dirs),
     [sendFolder],
   );
   const sendFolderToDevice = useCallback(
-    (deviceId: string, folderName: string, entries: FolderEntry[]) =>
-      sendFolder("device", deviceId, folderName, entries),
+    (deviceId: string, folderName: string, entries: FolderEntry[], dirs: string[] = []) =>
+      sendFolder("device", deviceId, folderName, entries, dirs),
     [sendFolder],
   );
+
+  const cancelTransfer = useCallback(() => {
+    const ok = peerRef.current?.cancelTransfer() ?? false;
+    setPaused(false);
+    return ok;
+  }, []);
+  const pauseTransfer = useCallback(() => {
+    const ok = peerRef.current?.pauseTransfer() ?? false;
+    if (ok) setPaused(true);
+    return ok;
+  }, []);
+  const resumeTransfer = useCallback(() => {
+    const ok = peerRef.current?.resumeTransfer() ?? false;
+    if (ok) setPaused(false);
+    return ok;
+  }, []);
 
   const clearCallError = useCallback(() => setCallError(null), []);
   const isContactOnline = useCallback((userId: string) => onlineContacts.has(userId), [onlineContacts]);
@@ -692,6 +887,10 @@ export function PresenceProvider({ children, onTransferComplete }: Props) {
         folders,
         sendFolderToContact,
         sendFolderToDevice,
+        paused,
+        cancelTransfer,
+        pauseTransfer,
+        resumeTransfer,
         clearCallError,
       }}
     >

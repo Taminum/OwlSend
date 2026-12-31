@@ -36,8 +36,22 @@ export function SendView({
   onNavigate?: (view: NavTarget) => void;
 }) {
   const { user } = useAuth();
-  const { connected, connectionType, transfers, folders, error, createRoom, sendFiles, sendFolder, reset, setPassphrase } =
-    useTransferSession(onComplete);
+  const {
+    connected,
+    connectionType,
+    transfers,
+    folders,
+    error,
+    paused,
+    createRoom,
+    sendFiles,
+    sendFolder,
+    cancelTransfer,
+    pauseTransfer,
+    resumeTransfer,
+    reset,
+    setPassphrase,
+  } = useTransferSession(onComplete);
   const [code, setCode] = useState<string | null>(null);
   const [files, setFiles] = useState<File[]>([]);
   const [isFolder, setIsFolder] = useState(false);
@@ -65,7 +79,7 @@ export function SendView({
     if (pendingFolderRef.current) {
       const sel = pendingFolderRef.current;
       pendingFolderRef.current = null;
-      void sendFolder(sel.folderName, sel.entries);
+      void sendFolder(sel.folderName, sel.entries, sel.dirs);
     } else if (pendingRef.current.length) {
       const p = pendingRef.current;
       pendingRef.current = [];
@@ -124,7 +138,7 @@ export function SendView({
   }
 
   async function startFolder(sel: FolderSelection) {
-    if (!sel.entries.length || code) return;
+    if ((!sel.entries.length && !sel.dirs.length) || code) return;
     setIsFolder(true);
     pendingFolderRef.current = sel;
     try {
@@ -178,10 +192,14 @@ export function SendView({
     }
   }
   const allDone = isFolder
-    ? folders.length > 0 && folders.every((f) => f.done || f.failed)
-    : transfers.length > 0 && transfers.every((t) => t.size > 0 && t.transferred >= t.size);
-  const inFlight = transfers.filter((t) => t.direction === "send" && t.size > 0 && t.transferred < t.size);
-  const sendActive = inFlight.length > 0;
+    ? folders.length > 0 && folders.every((f) => (f.done && !f.failed && !f.canceled) || f.failed || f.canceled)
+    : transfers.length > 0 &&
+      transfers.every((t) => t.direction !== "send" || t.verified !== undefined || t.failed || t.canceled);
+  const inFlight = transfers.filter(
+    (t) => t.direction === "send" && !t.failed && !t.canceled && t.verified === undefined,
+  );
+  const folderActive = isFolder && folders.some((f) => !f.done && !f.failed && !f.canceled);
+  const sendActive = inFlight.length > 0 || folderActive;
   const sendTotal = inFlight.reduce((s, t) => s + t.size, 0);
   const sendDone = inFlight.reduce((s, t) => s + t.transferred, 0);
   useWakeLock(sendActive);
@@ -244,6 +262,22 @@ export function SendView({
               : "Direct connection"}
         </div>
       )}
+      {connected && sendActive && (
+        <div className="status-line" style={{ justifyContent: "center", gap: 8, marginTop: 12 }}>
+          <button className="btn btn-ghost btn-sm" onClick={() => cancelTransfer()}>
+            Cancel
+          </button>
+          {paused ? (
+            <button className="btn btn-ghost btn-sm" onClick={() => resumeTransfer()}>
+              Resume
+            </button>
+          ) : (
+            <button className="btn btn-ghost btn-sm" onClick={() => pauseTransfer()}>
+              Pause
+            </button>
+          )}
+        </div>
+      )}
       {connected && !allDone && (
         <p className="muted" style={{ marginTop: 14, fontSize: 12.5, textAlign: "center" }}>
           Reconnects automatically if the connection drops — closing the tab cancels the transfer.
@@ -267,19 +301,30 @@ export function SendView({
     <ul className="file-list">
       {files.map((f, i) => {
         const t = transfers.find((x) => x.name === f.name && x.direction === "send");
+        const settled = Boolean(t && (t.verified !== undefined || t.failed || t.canceled));
         const pct = t && t.size ? Math.round((t.transferred / t.size) * 100) : 0;
-        const done = pct >= 100;
+        const done = settled || pct >= 100;
+        const sub = t?.failed
+          ? t.canceled
+            ? "Canceled"
+            : `Failed${t.reason ? ` — ${t.reason}` : ""}`
+          : done
+            ? `${formatBytes(f.size)}${t?.verified ? " · ✓ verified" : t?.legacy ? " · legacy (unverified)" : ""}`
+            : `${pct}%`;
         return (
           <li key={i} className="file-row" style={{ display: "block" }}>
             <div style={{ display: "flex", alignItems: "center", gap: 11 }}>
               <FileIcon size={18} className="file-icon" />
               <span className="file-meta">
                 <span className="file-name">{f.name}</span>
-                <span className="file-sub">{done ? formatBytes(f.size) : `${pct}%`}</span>
+                <span className={`file-sub${t?.failed ? " failed-tag" : ""}`}>{sub}</span>
               </span>
             </div>
             <div className="progress-track">
-              <div className={`progress-fill ${done ? "done" : ""}`} style={{ width: `${pct}%` }} />
+              <div
+                className={`progress-fill ${done ? "done" : ""} ${t?.failed ? "failed" : ""}`}
+                style={{ width: `${t?.failed || t?.canceled ? 100 : pct}%` }}
+              />
             </div>
           </li>
         );
@@ -404,9 +449,9 @@ export function SendView({
                     onChange={(e) => setPassphraseInput(e.target.value)}
                   />
                   <p className="muted" style={{ marginTop: 8, fontSize: 12.5 }}>
-                    End-to-end encrypts the file and its name. Tell the recipient the passphrase through a{" "}
-                    <strong>different channel</strong> — sending it with the code defeats the purpose.
-                    Applies to single files (not folders).
+                    End-to-end encrypts the files, their names and the folder structure. Tell the recipient the
+                    passphrase through a <strong>different channel</strong> — sending it with the code defeats the
+                    purpose. Older clients can't receive encrypted folders.
                   </p>
 
                   <label className="burn-check" style={{ marginTop: 14 }}>

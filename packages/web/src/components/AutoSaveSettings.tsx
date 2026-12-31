@@ -18,10 +18,12 @@ export function AutoSaveSettings() {
   async function toggle() {
     if (!native?.autoSaveSet || !config) return;
     setConfig(await native.autoSaveSet({ enabled: !config.enabled }));
+    window.dispatchEvent(new Event("owlsend-autosave"));
   }
   async function changeDir() {
     if (!native?.autoSavePickDir) return;
     setConfig(await native.autoSavePickDir());
+    window.dispatchEvent(new Event("owlsend-autosave"));
   }
 
   return (

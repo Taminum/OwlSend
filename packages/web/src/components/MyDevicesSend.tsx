@@ -103,7 +103,7 @@ export function MyDevicesSend({
     const chosen = Array.from(e.target.files ?? []);
     if (targetRef.current && chosen.length) {
       const sel = selectionFromInputFiles(chosen);
-      sendFolderToDevice(targetRef.current, sel.folderName, sel.entries);
+      sendFolderToDevice(targetRef.current, sel.folderName, sel.entries, sel.dirs);
     }
     e.target.value = "";
   }
