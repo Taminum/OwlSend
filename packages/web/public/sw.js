@@ -1,6 +1,6 @@
 // Minimal service worker: makes the app installable and gives an offline shell,
 // without ever caching dynamic/authenticated traffic.
-const CACHE = "owlsend-v2";
+const CACHE = "owlsend-v3";
 
 self.addEventListener("install", () => self.skipWaiting());
 
@@ -61,7 +61,9 @@ self.addEventListener("fetch", (event) => {
       (async () => {
         try {
           const res = await fetch(req);
-          (await caches.open(CACHE)).put("/", res.clone());
+          // Only cache a successful shell; an error/offline page would
+          // otherwise replace the good fallback.
+          if (res.ok) (await caches.open(CACHE)).put("/", res.clone());
           return res;
         } catch {
           return (await caches.match("/")) || Response.error();

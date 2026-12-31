@@ -19,7 +19,7 @@
     "appId": "com.owlsend.app",
     "productName": "OwlSend",
     "icon": "build/icon.ico",
-    "files": ["main.js", "preload.js", "setup.html", "assets/**/*"],
+    "files": ["main.js", "preload.js", "pathSafety.js", "setup.html", "assets/**/*"],
     "directories": {
       "output": "release"
     },

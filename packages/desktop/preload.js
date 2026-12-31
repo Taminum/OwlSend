@@ -6,9 +6,6 @@ contextBridge.exposeInMainWorld("owlsend", {
   isDesktop: true,
   pickSaveDir: () => ipcRenderer.invoke("pick-save-dir"),
   writeFolderFile: (arg) => ipcRenderer.invoke("write-folder-file", arg),
-  pickFolder: () => ipcRenderer.invoke("pick-folder"),
-  readFile: (fullPath) => ipcRenderer.invoke("read-file", fullPath),
-  notify: (arg) => ipcRenderer.invoke("notify", arg),
   // Auto-save (desktop-local config)
   deviceName: () => ipcRenderer.invoke("device-name"),
   autoSaveGet: () => ipcRenderer.invoke("autosave:get"),
