@@ -185,6 +185,8 @@ jobs:
       DATABASE_URL: postgresql://owlsend:owlsend_ci_test_pass@127.0.0.1:5432/owlsend?schema=public
       JWT_SECRET: ci-test-jwt-secret-0123456789abcdef0123456789abcdef
       INTERNAL_API_SECRET: ci-test-internal-secret-0123456789abcdef0123456789abcdef
+      # Signaling reads INTERNAL_SECRET; it must match the API's INTERNAL_API_SECRET.
+      INTERNAL_SECRET: ci-test-internal-secret-0123456789abcdef0123456789abcdef
       WEB: http://127.0.0.1:15173
       API: http://127.0.0.1:18081
     steps:
