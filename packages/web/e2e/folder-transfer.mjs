@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { unzipSync, strFromU8 } from "fflate";
 
-const WEB = "http://localhost:5173";
+const WEB = process.env.WEB || "http://localhost:5173";
 const folderName = "myfolder";
 const root = join(tmpdir(), "owlsend-folder-" + Date.now());
 const base = join(root, folderName);

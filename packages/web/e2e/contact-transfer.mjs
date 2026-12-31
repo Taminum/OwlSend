@@ -8,8 +8,8 @@
 // with users alice@example.com / bob2@example.com present.
 import { chromium } from "playwright";
 
-const WEB = "http://localhost:5173";
-const API = "http://localhost:8081";
+const WEB = process.env.WEB || "http://localhost:5173";
+const API = process.env.API || "http://localhost:8081";
 const FILE_NAME = "playwright-photo.bin";
 const SIZE = 256 * 1024 + 123; // spans multiple 64KB chunks; non-round size
 const pattern = (i) => (i * 31 + 7) % 256;

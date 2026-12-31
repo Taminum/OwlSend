@@ -7,8 +7,8 @@
 // with users alice@example.com / bob2@example.com present.
 import { chromium } from "playwright";
 
-const WEB = "http://localhost:5173";
-const API = "http://localhost:8081";
+const WEB = process.env.WEB || "http://localhost:5173";
+const API = process.env.API || "http://localhost:8081";
 const FILE_NAME = "multi-send-photo.bin";
 const SIZE = 128 * 1024 + 77;
 const pattern = (i) => (i * 31 + 7) % 256;
@@ -56,7 +56,7 @@ async function main() {
 
     // Alice stages a file → active-send screen with the one-time code appears.
     await alicePage
-      .locator(".view > input[type=file]:not([webkitdirectory])")
+      .locator('.send-main input[type="file"]:not([webkitdirectory])')
       .setInputFiles({ name: FILE_NAME, mimeType: "application/octet-stream", buffer });
     await alicePage.locator(".share-code").first().waitFor({ timeout: 10000 });
     check("code screen shown after staging file", true);

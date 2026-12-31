@@ -6,8 +6,8 @@
 // Prereqs: api (8081), signaling (8080), web (5173), Postgres.
 import { chromium } from "playwright";
 
-const WEB = "http://localhost:5173";
-const API = "http://localhost:8081";
+const WEB = process.env.WEB || "http://localhost:5173";
+const API = process.env.API || "http://localhost:8081";
 const FILE_NAME = "self-send.bin";
 const SIZE = 64 * 1024 + 17;
 const pattern = (i) => (i * 31 + 7) % 256;
@@ -30,6 +30,14 @@ async function main() {
     await senderCtx.request.post(`${API}/auth/login`, {
       data: { email: "alice@example.com", password: "hunter2pass" },
     });
+    // Remove leftover paired devices from earlier runs so the row is unique.
+    const existing = await senderCtx.request.get(`${API}/devices`);
+    if (existing.ok()) {
+      const { devices } = await existing.json();
+      for (const d of devices) {
+        if (!d.isCurrent) await senderCtx.request.post(`${API}/devices/${d.id}/revoke`);
+      }
+    }
     const sender = await senderCtx.newPage();
 
     // Target device: a fresh session that pairs into Alice's account (this is
@@ -46,7 +54,7 @@ async function main() {
     await sender.goto(WEB);
     await sender.locator(".nav-item", { hasText: "Settings" }).click();
     await sender.getByRole("button", { name: /Link a new device/ }).click();
-    await sender.locator(".code-input").fill(code);
+    await sender.locator('.code-input[maxlength="6"]').fill(code);
     await sender.getByRole("button", { name: /^Continue$/ }).click();
     await sender.getByRole("button", { name: /Approve & link/ }).click();
 
@@ -61,15 +69,24 @@ async function main() {
     // Keep the device page on a view that holds the presence socket open.
     await device.goto(WEB);
 
-    // Sender opens Send: the paired device appears under "My devices", online.
+    // Sender opens Send: the paired device appears under "Your devices", online.
     await sender.goto(WEB);
-    const myDevices = sender.locator(".card", { hasText: "My devices" });
+    const myDevices = sender
+      .locator(".card")
+      .filter({ has: sender.locator(".panel-title", { hasText: "Your devices" }) });
     const shown = await myDevices
       .waitFor({ timeout: 15000 })
       .then(() => true)
       .catch(() => false);
-    check("‘My devices’ lists the paired device", shown);
-    const row = myDevices.locator(".file-row").first();
+    check("‘Your devices’ lists the paired device", shown);
+    const { devices: pairedDevices } = await (await senderCtx.request.get(`${API}/devices`)).json();
+    const pairedDevice = pairedDevices
+      .filter((d) => !d.isCurrent)
+      .sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)))[0];
+    const row = myDevices
+      .locator(".file-row")
+      .filter({ has: sender.locator(".file-name", { hasText: pairedDevice?.label ?? "New device" }) })
+      .first();
     const onlineShown = await row
       .locator(".file-sub.online-tag")
       .waitFor({ timeout: 15000 })

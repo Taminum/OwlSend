@@ -8,8 +8,8 @@
 // Prereqs: api (8081, with pairing), web (5173), Postgres.
 import { chromium } from "playwright";
 
-const WEB = "http://localhost:5173";
-const API = "http://localhost:8081";
+const WEB = process.env.WEB || "http://localhost:5173";
+const API = process.env.API || "http://localhost:8081";
 
 async function gotoSettings(page) {
   await page.goto(WEB);
@@ -30,6 +30,14 @@ async function main() {
     await approverCtx.request.post(`${API}/auth/login`, {
       data: { email: "alice@example.com", password: "hunter2pass" },
     });
+    // Remove leftover paired devices from earlier runs so the new row is unique.
+    const existing = await approverCtx.request.get(`${API}/devices`);
+    if (existing.ok()) {
+      const { devices } = await existing.json();
+      for (const d of devices) {
+        if (!d.isCurrent) await approverCtx.request.post(`${API}/devices/${d.id}/revoke`);
+      }
+    }
     const approver = await approverCtx.newPage();
     await gotoSettings(approver);
     const seesPanel = await approver
@@ -50,7 +58,7 @@ async function main() {
 
     // Approver links the new device by its code.
     await approver.getByRole("button", { name: /Link a new device/ }).click();
-    await approver.locator(".code-input").fill(code);
+    await approver.locator('.code-input[maxlength="6"]').fill(code);
     await approver.getByRole("button", { name: /^Continue$/ }).click();
     // Confirmation shows what's being approved.
     await approver.getByRole("button", { name: /Approve & link/ }).waitFor({ timeout: 10000 });
@@ -81,9 +89,17 @@ async function main() {
     // Approver's device list now includes it (browser reports platform "web").
     await approver.reload();
     await approver.locator(".nav-item", { hasText: "Settings" }).click();
-    const deviceRow = approver
+    const { devices: pairedDevices } = await (await approverCtx.request.get(`${API}/devices`)).json();
+    const paired = pairedDevices
+      .filter((d) => !d.isCurrent)
+      .sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)))[0];
+    check("approver's device list has the new device", Boolean(paired), JSON.stringify(paired));
+    const pairedCard = approver
+      .locator(".card")
+      .filter({ has: approver.locator(".panel-title", { hasText: "Paired devices" }) });
+    const deviceRow = pairedCard
       .locator(".file-row")
-      .filter({ has: approver.locator(".file-name", { hasText: "New device" }) });
+      .filter({ has: approver.locator(".file-name", { hasText: paired?.label ?? "New device" }) });
     const listed = await deviceRow
       .first()
       .waitFor({ timeout: 15000 })
