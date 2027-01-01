@@ -1,10 +1,15 @@
 {
   "name": "@owlsend/desktop-tauri",
-  "version": "0.3.0-spike",
+  "version": "0.3.0",
   "private": true,
-  "description": "OwlSend Tauri 2 spike shell (Windows / WebView2)",
+  "description": "OwlSend desktop client (Tauri 2, Windows / WebView2)",
   "scripts": {
-    "tauri": "tauri"
+    "tauri": "tauri",
+    "build:web": "pnpm --filter @owlsend/web build",
+    "build:online": "tauri build --bundles nsis",
+    "build:offline": "tauri build --bundles nsis --config src-tauri/tauri.offline.conf.json",
+    "build:installers": "node scripts/build-installers.mjs",
+    "check:version": "node scripts/check-version.mjs"
   },
   "devDependencies": {
     "@tauri-apps/cli": "2.13.1"

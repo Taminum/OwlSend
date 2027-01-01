@@ -1,24 +1,154 @@
-# @owlsend/desktop-tauri (Windows shell)
+# @owlsend/desktop-tauri — OwlSend for Windows (Tauri 2)
 
-Windows Tauri 2 client for OwlSend. It loads the locally built
-`packages/web/dist` bundle as a trusted app origin (`http://tauri.localhost`)
-and reuses the existing signaling/API/TURN stack and transfer protocol. See
+Windows desktop client for OwlSend, built with Tauri 2 and Microsoft Edge
+WebView2. It bundles the React web UI (`packages/web/dist`) as a trusted app
+origin (`http://tauri.localhost`), reuses the existing signaling/API/TURN stack
+and transfer protocol, and adds native Windows integration: streaming
+file/folder saves, native dialogs, tray, notifications, autostart, deep links,
+single instance and close-to-tray. See
 `docs/adr/0001-desktop-tauri-vs-electron.md` for measurements, security notes
-and the decision record.
+and the decision record; Electron (`packages/desktop`) remains the shipping
+client until the Tauri client reaches feature parity.
 
-## Build
+## Requirements
+
+**Running the app**
+
+- Windows 10 1809+ or Windows 11, x64.
+- Microsoft Edge WebView2 Runtime (Evergreen). It ships with Windows 11 and
+  current Windows 10. If it is missing, the online installer downloads
+  Microsoft's bootstrapper and installs it; the offline installer embeds the
+  WebView2 Runtime installer and needs no internet connection.
+
+**Building**
+
+- Node.js 24 and pnpm 10 (`pnpm install` at the repo root).
+- Rust stable (MSVC toolchain) with the Visual Studio C++ build tools.
+- Windows x64 host (NSIS installers are built on Windows).
+- Internet access on the first build: Tauri downloads NSIS and, for the offline
+  installer, the Microsoft WebView2 Runtime installer (~295 MB). Both are
+  cached under `%LOCALAPPDATA%\tauri`.
+
+## Building installers
+
+From the repo root:
 
 ```bash
-# from repo root
-VITE_API_URL=http://127.0.0.1:8092 VITE_SIGNALING_URL=ws://127.0.0.1:8091 \
-  pnpm --filter @owlsend/web build
-cd packages/desktop-tauri
-pnpm exec tauri build   # requires Rust + MSVC Build Tools + WebView2 Runtime
+pnpm install
+pnpm --filter @owlsend/desktop-tauri build:installers
 ```
 
-The build produces `owlsend-desktop-tauri.exe` and the NSIS installer
-(`OwlSend_<version>_x64-setup.exe`). `CARGO_TARGET_DIR` can point elsewhere
-when the system drive is short on space.
+This builds the web bundle and writes all distributables plus checksums to
+`packages/desktop-tauri/dist/`:
+
+| File | Description |
+| --- | --- |
+| `OwlSend_<version>_x64-setup.exe` | Online installer — WebView2 `downloadBootstrapper` (primary, ~2 MB). |
+| `OwlSend_<version>_x64-setup-offline.exe` | Offline installer — WebView2 `offlineInstaller` embedded (~290 MB). |
+| `OwlSend_<version>_x64-portable.zip` | Portable no-install `OwlSend.exe` + `README.txt`. |
+| `SHA256SUMS.txt` | `sha256sum -c` compatible checksums. |
+
+Individual variants:
+
+```bash
+pnpm --filter @owlsend/desktop-tauri build:web
+pnpm --filter @owlsend/desktop-tauri build:online
+pnpm --filter @owlsend/desktop-tauri build:offline
+```
+
+`build:online` uses `src-tauri/tauri.conf.json` (WebView2
+`downloadBootstrapper`). `build:offline` merges
+`src-tauri/tauri.offline.conf.json` on top of it
+(`tauri build --config src-tauri/tauri.offline.conf.json`), switching
+`bundle.windows.webviewInstallMode` to `offlineInstaller`. Both variants share
+the same NSIS settings, icons, identifier and version.
+
+The bundled web UI is built from `packages/web` with the current environment:
+set `VITE_API_URL` and `VITE_SIGNALING_URL` (CI reads the repository variables
+`OWLSEND_API_URL` and `OWLSEND_SIGNALING_URL`) to bake the server endpoints
+into the bundle; if they are unset, the first launch shows the server setup
+screen and the address can be changed later in Settings. `CARGO_TARGET_DIR`
+can point the Rust build at another drive.
+
+### Versioning
+
+The Tauri package version is kept in three places and checked by
+`scripts/check-version.mjs` (also run by CI, including the tag check):
+
+- `packages/desktop-tauri/package.json`
+- `packages/desktop-tauri/src-tauri/tauri.conf.json`
+- `packages/desktop-tauri/src-tauri/Cargo.toml`
+
+It currently follows the desktop line **0.3.0** (`packages/desktop` and the
+existing `v0.3.0` release). Bump all three together before pushing a release
+tag; the tag must be `v<version>` (the `v0.3.0` tag is already used by the
+Electron release).
+
+## Install, update, uninstall
+
+- **Install:** run `OwlSend_<version>_x64-setup.exe` (or the `-offline` build).
+  Per-user install (`installMode: "currentUser"`), no administrator rights and
+  no UAC prompt. Files go to `%LOCALAPPDATA%\OwlSend`; the installer creates a
+  Start Menu shortcut (`OwlSend`), offers a Desktop shortcut on the finish page
+  (created automatically in silent mode unless `/NS` is passed) and registers
+  an "OwlSend" entry in Apps & features under `HKCU`.
+  Silent install: `OwlSend_<version>_x64-setup.exe /S` (`/NS` skips shortcuts,
+  `/D=<dir>` selects the install directory).
+- **Update:** run the newer installer over the installed version. The NSIS
+  installer detects the existing installation and updates it in place while
+  keeping settings and app data (silent: `/S /UPDATE`).
+- **Uninstall:** Apps & features → OwlSend → Uninstall, or
+  `%LOCALAPPDATA%\OwlSend\uninstall.exe`. Tick **Delete the application data**
+  to also remove `%APPDATA%\com.owlsend.desktop` (settings) and
+  `%LOCALAPPDATA%\com.owlsend.desktop` (WebView2 data). Silent clean uninstall:
+  `uninstall.exe /S /DELETEAPPDATA`. Without that option, app data is kept.
+  Uninstall also removes the Start with Windows `Run` value and the
+  `owlsend://` protocol handler when it still points at this installation.
+- **Portable:** unzip `OwlSend_<version>_x64-portable.zip` and run
+  `OwlSend.exe`; WebView2 Runtime must already be installed. App data still
+  lives in the same `%APPDATA%` / `%LOCALAPPDATA%` folders.
+
+### SmartScreen and code signing
+
+The installers are **not code-signed** yet. Windows SmartScreen may show
+"Windows protected your PC" / an unknown publisher warning: choose **More
+info → Run anyway** only if the file was downloaded from the official GitHub
+release, and verify its SHA-256 against `SHA256SUMS.txt`. Code signing and an
+update channel are separate follow-up decisions (roadmap §19).
+
+### Application identity
+
+- Product / shortcut / uninstall entry name: **OwlSend**
+- Executable: `OwlSend.exe` (`mainBinaryName: "OwlSend"`)
+- Identifier: `com.owlsend.desktop` (replaces the R2 `...spike` identifier;
+  intentionally distinct from the Electron `com.owlsend.app` app id so both
+  clients can be installed side by side during the transition without sharing
+  data or registry entries)
+- Icons: `src-tauri/icons/` — OwlSend brand assets shared with Electron
+  (`packages/desktop/build/gen-icons.mjs` rasterizes `packages/web/public/logo.svg`):
+  `icon.ico` (16, 24, 32, 48, 64, 128, 256 px), `32x32.png`, `128x128.png`,
+  `128x128@2x.png` (256 px) and `tray.png` (32 px, embedded in `main.rs`).
+
+## CI and releases
+
+`.github/workflows/desktop-tauri.yml` builds on `windows-latest`:
+
+- **Pull requests / manual runs:** builds the web bundle, online and offline
+  NSIS installers and the portable zip, verifies `SHA256SUMS.txt` and uploads
+  the `owlsend-tauri-windows` artifact.
+- **Version tags `v*`:** additionally renders release notes from
+  `docs/releases/TEMPLATE.md` and attaches all artifacts plus `SHA256SUMS.txt`
+  to the GitHub Release (creating it if missing, or filling an empty body;
+  existing notes are left untouched).
+- Caches Cargo (`Swatinem/rust-cache`) and the Tauri tools/WebView2 offline
+  installer (`%LOCALAPPDATA%\tauri`). The existing Electron
+  `desktop-release.yml`, `ci.yml`, `images.yml` and `android.yml` workflows are
+  unchanged.
+
+Release checklist: bump the version in the three files above, update the
+release notes template if needed, merge to `master`, then
+`git tag vX.Y.Z && git push origin vX.Y.Z`. The workflow rejects a tag that
+does not match the configured version.
 
 ## Native bridge
 
@@ -93,15 +223,15 @@ Environment variables used by the local measurement scripts:
   restored across launches and clamped to the visible monitor area
   (`window.json`). Web UI preferences stay in localStorage; desktop settings
   live in `settings.json` under the app config directory
-  (`%APPDATA%\com.owlsend.desktop.spike`, or
+  (`%APPDATA%\com.owlsend.desktop`, or
   `OWLSEND_SPIKE_DATA_DIR/config` in tests).
 - **Single instance and deep links.** A second launch focuses/restores the
   existing window and forwards deep links. `owlsend://receive?code=<8 chars>`
   fills the receive code; `owlsend://pair?code=<6 digits>` opens Settings with
   the explicit pairing approval screen (never auto-approves). Invalid links,
   extra parameters or secrets are ignored. The `owlsend://` protocol handler is
-  registered under `HKCU\Software\Classes\owlsend` at startup; an installer may
-  replace it later.
+  registered under `HKCU\Software\Classes\owlsend` at startup; the NSIS
+  uninstaller removes it when it still points at this installation.
 - **Opening local files.** `showInFolder` only accepts paths that the app
   itself created or picked in the current session (saved-path whitelist).
 

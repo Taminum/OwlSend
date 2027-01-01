@@ -21,3 +21,6 @@ packages/android/.bundle/
 
 # Tauri generated capability schemas
 packages/desktop-tauri/src-tauri/gen/
+
+# Rust / Tauri build output
+packages/desktop-tauri/src-tauri/target/

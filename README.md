@@ -41,6 +41,7 @@ packages/
   api         Fastify + Prisma + Postgres: accounts, contacts, transfer history
   web         React + Vite app
   desktop     Electron shell around the web app (native folder saves)
+  desktop-tauri  Tauri 2 Windows shell (bundled web UI, native saves, tray)
 ```
 
 ## Local development
@@ -150,6 +151,53 @@ the receiving side depends on the environment:
   write the real tree; or download a `.zip`.
 - **Firefox / Safari:** downloads a single `.zip` (they can't write folders from
   a web page). Empty subfolders are skipped.
+
+## Windows desktop app (Tauri 2)
+
+The next-generation Windows client lives in `packages/desktop-tauri` — a small
+Tauri 2 shell around the same web UI with native file/folder saves, tray,
+notifications and streaming writes. The Electron shell below stays available
+until the Tauri client reaches feature parity.
+
+### Install
+
+Download the latest installer from
+[GitHub Releases](https://github.com/Taminum/OwlSend/releases/latest):
+
+- `OwlSend_<version>_x64-setup.exe` — **online installer (recommended)**, about
+  2 MB; downloads Microsoft's WebView2 Runtime bootstrapper only if the runtime
+  is missing.
+- `OwlSend_<version>_x64-setup-offline.exe` — **offline installer** for machines
+  without internet; bundles the WebView2 Runtime installer (~290 MB).
+- `OwlSend_<version>_x64-portable.zip` — portable `OwlSend.exe`, no installer
+  (WebView2 Runtime must already be present).
+
+**Requirements:** Windows 10 (1809 or newer) or Windows 11, x64, and Microsoft
+Edge WebView2 Runtime (preinstalled on Windows 11 and current Windows 10; the
+online installer fetches it when missing).
+
+The installer is per-user and needs no administrator rights: it installs to
+`%LOCALAPPDATA%\OwlSend`, adds an **OwlSend** shortcut to the Start Menu (and
+optionally the Desktop) and an "OwlSend" entry to Apps & features.
+
+**Update:** run the newer installer over the installed version — settings and
+app data are kept.
+
+**Uninstall:** Apps & features → OwlSend → Uninstall, or
+`%LOCALAPPDATA%\OwlSend\uninstall.exe`. Tick **Delete the application data** to
+also remove `%APPDATA%\com.owlsend.desktop` and
+`%LOCALAPPDATA%\com.owlsend.desktop` (silent clean uninstall:
+`uninstall.exe /S /DELETEAPPDATA`). Uninstall also removes the Start with
+Windows entry and the `owlsend://` protocol handler when it points at the
+installed app.
+
+**SmartScreen:** the installers are not code-signed yet, so Windows may show
+"Windows protected your PC". Choose **More info → Run anyway** only for files
+downloaded from this repository and verify the SHA-256 against `SHA256SUMS.txt`
+attached to the release. Code signing is a later step.
+
+Building from source, installer variants, silent flags and the release process
+are documented in [`packages/desktop-tauri/README.md`](packages/desktop-tauri/README.md).
 
 ## Desktop app (Electron)
 
