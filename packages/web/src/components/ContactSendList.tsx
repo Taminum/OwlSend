@@ -73,7 +73,7 @@ export function ContactSendList({
     const chosen = Array.from(e.target.files ?? []);
     if (targetRef.current && chosen.length) {
       const sel = selectionFromInputFiles(chosen);
-      sendFolderToContact(targetRef.current, sel.folderName, sel.entries);
+      sendFolderToContact(targetRef.current, sel.folderName, sel.entries, sel.dirs);
     }
     e.target.value = "";
   }

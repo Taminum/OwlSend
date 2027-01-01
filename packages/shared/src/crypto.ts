@@ -127,6 +127,108 @@ export async function decryptName(
   return new TextDecoder().decode(pt);
 }
 
+// --- Protocol v2 crypto helpers ---
+//
+// v2 keeps the same PBKDF2/AES-GCM primitives but makes the (key, IV) space
+// collision-free across a whole transfer (manifest, every entry's name and
+// every entry's chunks, including across a resume):
+//   * manifest:      IV = nonce || MANIFEST_SEQ,            AAD = transferId || MANIFEST_SEQ
+//   * entry names:   IV = nonce || (NAME_SEQ-2-index),      AAD = (transferId:entryId) || nameSeq
+//   * entry chunks:  IV = nonce || globalChunkCounter,      AAD = (transferId:entryId) || entrySeq
+// `globalChunkCounter` is the entry's cumulative chunk offset in the manifest
+// (deterministic from entry sizes), so it is restored identically after a
+// resume without reusing any IV. Legacy v1 keeps its original AAD/IV scheme.
+export const MANIFEST_SEQ = Number.MAX_SAFE_INTEGER - 1;
+
+export function entryNameSeq(entryIndex: number): number {
+  if (!Number.isInteger(entryIndex) || entryIndex < 0 || entryIndex > 10_000) {
+    throw new RangeError(`entry index out of range: ${entryIndex}`);
+  }
+  return NAME_SEQ - 2 - entryIndex;
+}
+
+export function v2ManifestIv(nonce: Uint8Array): Uint8Array {
+  return buildIv(nonce, MANIFEST_SEQ);
+}
+
+export function v2ManifestAad(transferId: string): Uint8Array {
+  return buildAad(transferId, MANIFEST_SEQ);
+}
+
+export function v2EntryChunkIv(nonce: Uint8Array, globalChunkSeq: number): Uint8Array {
+  return buildIv(nonce, globalChunkSeq);
+}
+
+export function v2EntryChunkAad(transferId: string, entryId: string, entrySeq: number): Uint8Array {
+  return buildAad(`${transferId}:${entryId}`, entrySeq);
+}
+
+export function v2EntryNameIv(nonce: Uint8Array, entryIndex: number): Uint8Array {
+  return buildIv(nonce, entryNameSeq(entryIndex));
+}
+
+export function v2EntryNameAad(transferId: string, entryId: string, entryIndex: number): Uint8Array {
+  return buildAad(`${transferId}:${entryId}`, entryNameSeq(entryIndex));
+}
+
+export async function encryptManifestJson(
+  key: CryptoKey,
+  json: string,
+  nonce: Uint8Array,
+  transferId: string,
+): Promise<string> {
+  const pt = new TextEncoder().encode(json);
+  const ct = await encryptChunk(key, pt.buffer as ArrayBuffer, v2ManifestIv(nonce), v2ManifestAad(transferId));
+  return toBase64(new Uint8Array(ct));
+}
+
+export async function decryptManifestJson(
+  key: CryptoKey,
+  b64: string,
+  nonce: Uint8Array,
+  transferId: string,
+): Promise<string> {
+  const ct = fromBase64(b64);
+  const pt = await decryptChunk(key, ct.buffer as ArrayBuffer, v2ManifestIv(nonce), v2ManifestAad(transferId));
+  return new TextDecoder().decode(pt);
+}
+
+export async function encryptEntryName(
+  key: CryptoKey,
+  name: string,
+  nonce: Uint8Array,
+  transferId: string,
+  entryId: string,
+  entryIndex: number,
+): Promise<string> {
+  const pt = new TextEncoder().encode(name);
+  const ct = await encryptChunk(
+    key,
+    pt.buffer as ArrayBuffer,
+    v2EntryNameIv(nonce, entryIndex),
+    v2EntryNameAad(transferId, entryId, entryIndex),
+  );
+  return toBase64(new Uint8Array(ct));
+}
+
+export async function decryptEntryName(
+  key: CryptoKey,
+  encName: string,
+  nonce: Uint8Array,
+  transferId: string,
+  entryId: string,
+  entryIndex: number,
+): Promise<string> {
+  const ct = fromBase64(encName);
+  const pt = await decryptChunk(
+    key,
+    ct.buffer as ArrayBuffer,
+    v2EntryNameIv(nonce, entryIndex),
+    v2EntryNameAad(transferId, entryId, entryIndex),
+  );
+  return new TextDecoder().decode(pt);
+}
+
 // --- base64 helpers for putting salt/nonce in JSON control messages ---
 
 export function toBase64(bytes: Uint8Array): string {

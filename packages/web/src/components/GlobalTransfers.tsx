@@ -9,11 +9,23 @@ import { FileIcon, XIcon, ReceiveIcon } from "../icons";
 import { useWakeLock } from "../wakeLock";
 import { useTransferTitle } from "../transferTitle";
 import { onFileDragStart } from "../dragOut";
+import { DownloadLink } from "./DownloadLink";
 
 // Floating panel that surfaces contact (presence) transfers from anywhere in the
 // app, so an incoming file is visible no matter which view you're on.
 export function GlobalTransfers() {
-  const { transfers, folders, callStatus, connectionType, callError, clearCallError } = usePresence();
+  const {
+    transfers,
+    folders,
+    callStatus,
+    connectionType,
+    callError,
+    clearCallError,
+    cancelTransfer,
+    paused,
+    pauseTransfer,
+    resumeTransfer,
+  } = usePresence();
   const [dismissed, setDismissed] = useState(false);
   const [preview, setPreview] = useState<Transfer | null>(null);
   const [received, setReceived] = useState<Transfer[]>([]);
@@ -22,8 +34,13 @@ export function GlobalTransfers() {
 
   // Keep the screen awake and show progress in the tab title while a contact
   // transfer is in flight.
-  const inFlight = transfers.filter((t) => t.size > 0 && t.transferred < t.size);
-  const active = inFlight.length > 0;
+  const inFlight = transfers.filter(
+    (t) =>
+      !t.failed &&
+      !t.canceled &&
+      (t.direction === "send" ? t.size > 0 && t.transferred < t.size : !t.blob),
+  );
+  const active = inFlight.length > 0 || folders.some((f) => !f.done && !f.failed && !f.canceled);
   const totalSize = inFlight.reduce((s, t) => s + t.size, 0);
   const done = inFlight.reduce((s, t) => s + t.transferred, 0);
   const pct = totalSize > 0 ? (done / totalSize) * 100 : 0;
@@ -44,9 +61,9 @@ export function GlobalTransfers() {
     const fresh = transfers.filter(
       (t) =>
         t.direction === "receive" &&
-        t.url &&
-        t.size > 0 &&
-        t.transferred >= t.size &&
+        (t.blob || t.savedPath) &&
+        !t.failed &&
+        !t.canceled &&
         !announcedRef.current.has(t.id),
     );
     if (fresh.length) {
@@ -80,7 +97,7 @@ export function GlobalTransfers() {
                     <span className="file-name">
                       {/* Клик по имени открывает предпросмотр поверх pop-up —
                           сам pop-up содержимое по-прежнему не показывает. */}
-                      {t.url ? (
+                      {t.blob ? (
                         <button className="linklike" onClick={() => setPreview(t)} title="Предпросмотр">
                           {t.name || "file"}
                         </button>
@@ -88,7 +105,10 @@ export function GlobalTransfers() {
                         t.name || "file"
                       )}
                     </span>
-                    <span className="file-sub">{formatBytes(t.size)}</span>
+                    <span className="file-sub">
+                      {formatBytes(t.size)}
+                      {t.verified ? " · ✓ verified" : t.legacy ? " · legacy (unverified)" : ""}
+                    </span>
                   </span>
                   {t.savedPath ? (
                     <button
@@ -99,10 +119,10 @@ export function GlobalTransfers() {
                       <ReceiveIcon size={14} /> Show in folder
                     </button>
                   ) : (
-                    t.url && (
-                      <a className="btn btn-primary btn-sm" href={t.url} download={t.name}>
+                    t.blob && (
+                      <DownloadLink className="btn btn-primary btn-sm" blob={t.blob} name={t.name}>
                         <ReceiveIcon size={14} /> Save
-                      </a>
+                      </DownloadLink>
                     )
                   )}
                 </li>
@@ -161,6 +181,22 @@ export function GlobalTransfers() {
             {callError} (dismiss)
           </p>
         )}
+        {active && (
+          <div className="status-line" style={{ justifyContent: "flex-start", gap: 8, padding: "4px 0" }}>
+            <button className="btn btn-ghost btn-sm" onClick={() => cancelTransfer()}>
+              Cancel
+            </button>
+            {paused ? (
+              <button className="btn btn-ghost btn-sm" onClick={() => resumeTransfer()}>
+                Resume
+              </button>
+            ) : (
+              <button className="btn btn-ghost btn-sm" onClick={() => pauseTransfer()}>
+                Pause
+              </button>
+            )}
+          </div>
+        )}
 
         <ul className="file-list">
           {folders.map((f) => (
@@ -168,8 +204,20 @@ export function GlobalTransfers() {
           ))}
           {transfers.map((t) => {
             const pct = t.size ? Math.round((t.transferred / t.size) * 100) : 0;
-            const done = pct >= 100;
-            const canPreview = t.direction === "receive" && done && t.url;
+            const done =
+              t.failed ||
+              t.canceled ||
+              (t.direction === "send" ? pct >= 100 && t.verified !== undefined : Boolean(t.blob || t.savedPath));
+            const canPreview = t.direction === "receive" && Boolean(t.blob) && !t.failed && !t.canceled;
+            const subText = t.failed
+              ? t.canceled
+                ? "Canceled"
+                : `Failed${t.reason ? ` — ${t.reason}` : ""}`
+              : done
+                ? `${t.savedPath ? "Saved to disk" : formatBytes(t.size)}${
+                    t.verified ? " · ✓ verified" : t.legacy ? " · legacy" : ""
+                  }`
+                : `${pct}%`;
             return (
               <li key={t.id} className="file-row" style={{ display: "block" }}>
                 <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
@@ -184,23 +232,35 @@ export function GlobalTransfers() {
                         `${t.direction === "send" ? "↑" : "↓"} ${t.name || "file"}`
                       )}
                     </span>
-                    <span className="file-sub">{done ? formatBytes(t.size) : `${pct}%`}</span>
+                    <span className={`file-sub${t.failed ? " failed-tag" : ""}`}>{subText}</span>
                   </span>
-                  {canPreview && (
-                    <a
+                  {t.savedPath && (
+                    <button
+                      className="btn btn-ghost btn-sm"
+                      onClick={() => void window.owlsend?.showInFolder?.(t.savedPath!)}
+                      title={t.savedPath}
+                    >
+                      Show in folder
+                    </button>
+                  )}
+                  {canPreview && t.blob && (
+                    <DownloadLink
                       className="file-action"
-                      href={t.url}
-                      download={t.name}
+                      blob={t.blob}
+                      name={t.name}
                       title="Download (or drag me to a folder)"
                       draggable
                       onDragStart={(e) => onFileDragStart(e, t)}
                     >
                       <ReceiveIcon size={16} />
-                    </a>
+                    </DownloadLink>
                   )}
                 </div>
                 <div className="progress-track">
-                  <div className={`progress-fill ${done ? "done" : ""}`} style={{ width: `${pct}%` }} />
+                  <div
+                    className={`progress-fill ${done ? "done" : ""} ${t.failed ? "failed" : ""}`}
+                    style={{ width: `${t.failed || t.canceled ? 100 : pct}%` }}
+                  />
                 </div>
               </li>
             );

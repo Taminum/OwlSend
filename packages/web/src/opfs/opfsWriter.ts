@@ -1,12 +1,9 @@
-// Main-thread wrapper around the OPFS worker. Spawns one worker per incoming
-// large file, hands chunks over as transferable ArrayBuffers, and exposes
-// writeChunk/finalize/abort as promises resolved by worker round-trips.
-//
-// The finished file is disk-backed: getFile() returns a File that streams from
-// OPFS, so building a download from it is not a large in-memory allocation —
-// that growing in-memory array was the OOM this whole path exists to avoid.
-import { CHUNK_SIZE } from "@owlsend/shared";
-import type { ToOpfsWorker, FromOpfsWorker } from "./opfsMessages";
+// Main-thread wrapper around the OPFS worker session. Used as the bounded-memory
+// staging sink for ALL browsers (Chromium included), for single files, batches
+// and whole folder trees. Bytes are written on disk in a worker and never
+// accumulated in JS memory; the finished artifact is a disk-backed Blob/File
+// that streams on download/preview/save.
+import type { ToOpfsWorker, FromOpfsWorker, ZipSourceFile } from "./opfsMessages";
 import { markInProgress, markCompleted, markAborted, removeRecord, touch } from "./transferStore";
 
 const HEARTBEAT_MS = 5_000;
@@ -30,7 +27,27 @@ export class NotEnoughSpaceError extends Error {
   }
 }
 
-export class OpfsWriter {
+// Reject up front if the incoming transfer can't fit, rather than starting and
+// failing partway through. Returns the estimated free bytes when known.
+export async function checkStorageSpace(declaredBytes: number): Promise<{ free: number | null }> {
+  if (typeof navigator === "undefined" || !navigator.storage) return { free: null };
+  await navigator.storage.persist?.().catch(() => {});
+  try {
+    const { quota, usage } = await navigator.storage.estimate();
+    if (typeof quota === "number" && typeof usage === "number") {
+      const free = quota - usage;
+      if (free < declaredBytes) throw new NotEnoughSpaceError(declaredBytes, free);
+      return { free };
+    }
+  } catch (err) {
+    if (err instanceof NotEnoughSpaceError) throw err;
+  }
+  return { free: null };
+}
+
+export type OpfsSessionKind = "file" | "folder";
+
+export class OpfsSession {
   private worker: Worker;
   private nextReqId = 1;
   private pending = new Map<number, { resolve: (v: { size?: number }) => void; reject: (e: Error) => void }>();
@@ -39,71 +56,84 @@ export class OpfsWriter {
   private heartbeat: ReturnType<typeof setInterval> | null = null;
   private done = false;
 
-  private constructor(readonly id: string) {
-    this.worker = new Worker(new URL("./opfsWorker.ts", import.meta.url), { type: "module" });
+  private constructor(
+    readonly rootName: string,
+    readonly kind: OpfsSessionKind,
+  ) {
+    this.worker = new Worker(new URL("./opfsSessionWorker.ts", import.meta.url), { type: "module" });
     this.worker.onmessage = (event: MessageEvent<FromOpfsWorker>) => this.onMessage(event.data);
     this.worker.onerror = (e) => this.failAll(new Error(e.message || "opfs worker error"));
   }
 
-  // Reject up front if the incoming transfer can't fit, rather than starting and
-  // failing partway through.
-  static async create(id: string, declaredSize: number): Promise<OpfsWriter> {
-    // Request persistent storage: without it the browser grants a best-effort,
-    // evictable quota that can be smaller than estimate() reports — the reason a
-    // large receive could fail mid-write. Granted once, then silent thereafter.
-    await navigator.storage.persist?.().catch(() => {});
-    const { quota, usage } = await navigator.storage.estimate();
-    if (typeof quota === "number" && typeof usage === "number") {
-      const free = quota - usage;
-      if (free < declaredSize) throw new NotEnoughSpaceError(declaredSize, free);
-    }
-    const w = new OpfsWriter(id);
-    await w.init();
-    await markInProgress(id);
-    w.heartbeat = setInterval(() => void touch(id), HEARTBEAT_MS);
-    return w;
+  static async create(kind: OpfsSessionKind, rootName: string, declaredBytes: number): Promise<OpfsSession> {
+    await checkStorageSpace(declaredBytes);
+    const session = new OpfsSession(rootName, kind);
+    await session.init();
+    await markInProgress(rootName);
+    session.heartbeat = setInterval(() => void touch(rootName).catch(() => {}), HEARTBEAT_MS);
+    return session;
   }
 
   private init(): Promise<void> {
     return new Promise((resolve, reject) => {
       this.readyResolve = resolve;
       this.readyReject = reject;
-      this.postMessage({ type: "init", id: this.id });
+      this.postMessage({ type: "init", rootName: this.rootName, kind: this.kind });
     });
   }
 
-  writeChunk(seq: number, data: ArrayBuffer): Promise<void> {
-    return this.request((reqId) => ({ type: "chunk", reqId, at: seq * CHUNK_SIZE, data }), [data]).then(
-      () => undefined,
-    );
+  openEntry(key: string): Promise<void> {
+    return this.request((reqId) => ({ type: "open", reqId, key })).then(() => undefined);
   }
 
-  async finalize(): Promise<number> {
-    const { size } = await this.request((reqId) => ({ type: "finalize", reqId }));
-    this.stopHeartbeat();
-    this.done = true;
-    await markCompleted(this.id); // the startup sweep deletes it later
+  // `data` is transferred to the worker; the caller must not reuse it.
+  writeEntry(key: string, at: number, data: ArrayBuffer): Promise<void> {
+    return this.request((reqId) => ({ type: "write", reqId, key, at, data }), [data]).then(() => undefined);
+  }
+
+  // Stream a ZIP of OPFS-staged entries directly in the worker: source files
+  // are read with a reused buffer through a sync access handle and written to
+  // the open "main" handle, so no chunk buffers cross isolates or pile up.
+  async zipFromOpfs(sourceRoot: string, files: ZipSourceFile[], dirs: string[]): Promise<number> {
+    const { size } = await this.request((reqId) => ({ type: "zip", reqId, sourceRoot, files, dirs }));
     return size ?? 0;
   }
 
-  // Disk-backed File for the completed transfer. Caller turns it into a download.
-  async getFile(mimeType: string): Promise<File> {
+  async closeEntry(key: string, expectedSize: number): Promise<number> {
+    const { size } = await this.request((reqId) => ({ type: "close", reqId, key, expectedSize }));
+    return size ?? 0;
+  }
+
+  async finalize(): Promise<void> {
+    await this.request((reqId) => ({ type: "finalize", reqId }));
+    this.stopHeartbeat();
+    this.done = true;
+    await markCompleted(this.rootName).catch(() => {});
+    this.worker.terminate();
+  }
+
+  // Disk-backed Blob for a finalized entry. For kind "file" pass key "main";
+  // for kind "folder" pass the manifest entry id.
+  async getBlob(entryKey: string, mimeType: string): Promise<Blob> {
     const root = await navigator.storage.getDirectory();
-    const fh = await root.getFileHandle(this.id);
+    const fh =
+      this.kind === "folder"
+        ? await (await root.getDirectoryHandle(this.rootName)).getFileHandle(entryKey)
+        : await root.getFileHandle(this.rootName);
     const file = await fh.getFile();
-    return new File([file], this.id, { type: mimeType });
+    return file.type === mimeType ? file : new Blob([file], { type: mimeType });
   }
 
   async abort(): Promise<void> {
     this.stopHeartbeat();
-    this.done = true;
     try {
-      await this.request((reqId) => ({ type: "abort", reqId }));
+      if (!this.done) await this.request((reqId) => ({ type: "abort", reqId }));
     } catch {
       /* best effort */
     }
-    await markAborted(this.id).catch(() => {});
-    await removeRecord(this.id).catch(() => {});
+    this.done = true;
+    await markAborted(this.rootName).catch(() => {});
+    await removeRecord(this.rootName).catch(() => {});
     this.worker.terminate();
   }
 
@@ -118,6 +148,7 @@ export class OpfsWriter {
     build: (reqId: number) => ToOpfsWorker,
     transfer: Transferable[] = [],
   ): Promise<{ size?: number }> {
+    if (this.done) return Promise.reject(new Error("opfs session closed"));
     const reqId = this.nextReqId++;
     return new Promise((resolve, reject) => {
       this.pending.set(reqId, { resolve, reject });
@@ -140,8 +171,6 @@ export class OpfsWriter {
       this.pending.delete(msg.reqId);
       return;
     }
-    // error — a real over-quota write surfaces as NotEnoughSpaceError so the UI
-    // shows "not enough space" rather than a generic save failure.
     const err = msg.quota ? new NotEnoughSpaceError(0, 0) : new Error(msg.error);
     if (msg.reqId != null) {
       this.pending.get(msg.reqId)?.reject(err);
@@ -162,4 +191,16 @@ export class OpfsWriter {
     if (this.heartbeat) clearInterval(this.heartbeat);
     this.heartbeat = null;
   }
+}
+
+// Remove a completed/aborted staging root from OPFS (file or directory tree).
+export async function releaseOpfsRoot(rootName: string): Promise<void> {
+  if (!isOpfsSupported()) return;
+  try {
+    const root = await navigator.storage.getDirectory();
+    await root.removeEntry(rootName, { recursive: true });
+  } catch {
+    /* already gone */
+  }
+  await removeRecord(rootName).catch(() => {});
 }

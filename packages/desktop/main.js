@@ -7,6 +7,7 @@ const { app, BrowserWindow, ipcMain, dialog, Notification, shell, Menu, Tray, na
 const path = require("node:path");
 const fs = require("node:fs");
 const os = require("node:os");
+const crypto = require("node:crypto");
 const { pathToFileURL } = require("node:url");
 const { sanitizeFileName, safeRelativeParts, resolveWithin, isInsideOrEqual } = require("./pathSafety");
 
@@ -256,6 +257,9 @@ function createWindow() {
       win.hide();
     }
   });
+  win.webContents.on("destroyed", () => {
+    void cleanupAllStreams();
+  });
 
   loadStart(win);
   return win;
@@ -344,6 +348,7 @@ if (!app.requestSingleInstanceLock()) {
 // real so the window 'close' handler stops hiding and lets the app exit.
 app.on("before-quit", () => {
   isQuitting = true;
+  void cleanupAllStreams();
 });
 
 // --- Server selection IPC (used by setup.html) ---
@@ -379,6 +384,7 @@ app.on("window-all-closed", () => {
   // The window hides rather than closes, so this normally never fires — the app
   // lives on in the tray. It only fires during a real Quit, where exiting is
   // exactly what we want.
+  if (isQuitting) void cleanupAllStreams();
   if (isQuitting && process.platform !== "darwin") app.quit();
 });
 
@@ -563,6 +569,362 @@ ipcMain.handle("write-folder-file", async (event, arg) => {
   if (!target) throw new Error("invalid path");
   await fs.promises.mkdir(path.dirname(target), { recursive: true });
   await fs.promises.writeFile(target, Buffer.from(bytes));
+  return true;
+});
+
+// --- Streaming native writers (bounded memory) ----------------------------
+//
+// The renderer streams received bytes in <= 1 MiB chunks instead of handing the
+// main process a whole file/folder in one IPC payload. Every stream writes to a
+// temp path inside a main-process-chosen root and is renamed into place only
+// after the full size is confirmed; abort or quit removes the partial output.
+
+const MAX_STREAM_CHUNK = 2 * 1024 * 1024; // renderer flushes at 1 MiB
+const activeStreams = new Map();
+
+function chunkBuffer(chunk) {
+  let buf;
+  if (chunk instanceof ArrayBuffer) buf = Buffer.from(chunk);
+  else if (ArrayBuffer.isView(chunk)) buf = Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+  else if (Array.isArray(chunk)) buf = Buffer.from(chunk);
+  else throw new Error("invalid_payload");
+  if (buf.byteLength > MAX_STREAM_CHUNK) throw new Error("chunk_too_large");
+  return buf;
+}
+
+function isSizeNumber(n) {
+  return typeof n === "number" && Number.isInteger(n) && n >= 0 && n <= Number.MAX_SAFE_INTEGER;
+}
+
+async function writeAll(fh, buf, position) {
+  let off = 0;
+  while (off < buf.byteLength) {
+    const { bytesWritten } = await fh.write(buf, off, buf.byteLength - off, position + off);
+    if (!bytesWritten) throw new Error("write_failed");
+    off += bytesWritten;
+  }
+}
+
+async function ensureFreeSpace(dir, bytes) {
+  if (typeof fs.promises.statfs !== "function") return;
+  let st;
+  try {
+    st = await fs.promises.statfs(dir);
+  } catch {
+    return;
+  }
+  const free = Number(st.bavail) * Number(st.bsize);
+  if (Number.isFinite(free) && bytes > 0 && free < bytes + 64 * 1024 * 1024) {
+    throw new Error("not_enough_space");
+  }
+}
+
+function streamHandle() {
+  return crypto.randomUUID();
+}
+
+async function abortStream(handle) {
+  const s = activeStreams.get(handle);
+  if (!s) return;
+  activeStreams.delete(handle);
+  if (s.kind === "autosave-folder") {
+    for (const f of s.files.values()) {
+      if (f.fh) {
+        try {
+          await f.fh.close();
+        } catch {
+          /* already closed */
+        }
+        f.fh = null;
+      }
+    }
+    try {
+      await fs.promises.rm(s.tmpRoot, { recursive: true, force: true });
+    } catch {
+      /* already gone */
+    }
+    return;
+  }
+  if (s.fh) {
+    try {
+      await s.fh.close();
+    } catch {
+      /* already closed */
+    }
+    s.fh = null;
+  }
+  if (s.tmpPath) {
+    try {
+      await fs.promises.rm(s.tmpPath, { force: true });
+    } catch {
+      /* already gone */
+    }
+  }
+}
+
+async function cleanupAllStreams() {
+  const handles = [...activeStreams.keys()];
+  for (const h of handles) await abortStream(h).catch(() => {});
+}
+
+function notifySaved(title, body, target) {
+  if (!Notification.isSupported()) return;
+  const note = new Notification({ title, body });
+  note.on("click", () => shell.showItemInFolder(target));
+  note.show();
+}
+
+// Auto-save a single incoming file by streaming chunks to a temp file, then
+// atomically renaming it into the configured folder under a unique name.
+ipcMain.handle("autosave:stream-begin", async (event, arg) => {
+  if (!isTrustedAppSender(event)) throw new Error("not_allowed");
+  const config = readConfig();
+  if (!config.enabled) return null;
+  const { name, size } = arg ?? {};
+  if (!isSizeNumber(size)) throw new Error("invalid_size");
+  const safeName = sanitizeFileName(name, "file");
+  await fs.promises.mkdir(config.dir, { recursive: true });
+  await ensureFreeSpace(config.dir, size);
+  const handle = streamHandle();
+  const tmpPath = path.join(config.dir, `.owlsend-${handle.slice(0, 8)}.part`);
+  const fh = await fs.promises.open(tmpPath, "wx");
+  activeStreams.set(handle, {
+    kind: "autosave-file",
+    fh,
+    tmpPath,
+    dir: config.dir,
+    safeName,
+    expectedSize: size,
+    written: 0,
+  });
+  return { handle };
+});
+
+ipcMain.handle("autosave:stream-write", async (event, arg) => {
+  if (!isTrustedAppSender(event)) throw new Error("not_allowed");
+  const s = activeStreams.get(arg?.handle);
+  if (!s || s.kind !== "autosave-file" || !s.fh) throw new Error("invalid_handle");
+  const buf = chunkBuffer(arg.chunk);
+  if (s.written + buf.byteLength > s.expectedSize) throw new Error("size_mismatch");
+  await writeAll(s.fh, buf, s.written);
+  s.written += buf.byteLength;
+});
+
+ipcMain.handle("autosave:stream-end", async (event, arg) => {
+  if (!isTrustedAppSender(event)) throw new Error("not_allowed");
+  const s = activeStreams.get(arg?.handle);
+  if (!s || s.kind !== "autosave-file" || !s.fh) throw new Error("invalid_handle");
+  if (s.written !== s.expectedSize) {
+    await abortStream(arg.handle);
+    throw new Error("size_mismatch");
+  }
+  await s.fh.close();
+  s.fh = null;
+  const target = uniquePath(s.dir, s.safeName);
+  await fs.promises.rename(s.tmpPath, target);
+  activeStreams.delete(arg.handle);
+  knownSaveRoots.add(path.resolve(s.dir));
+  notifySaved("Saved", path.basename(target), target);
+  return { saved: true, path: target };
+});
+
+ipcMain.handle("autosave:stream-abort", async (event, arg) => {
+  if (!isTrustedAppSender(event)) throw new Error("not_allowed");
+  await abortStream(arg?.handle);
+});
+
+function folderParts(s, relativePath) {
+  const parts = safeRelativeParts(relativePath);
+  if (!parts) return null;
+  if (parts[0] === s.rawFolderName || parts[0] === s.safeName) parts.shift();
+  return parts.length ? parts : null;
+}
+
+ipcMain.handle("autosave:folder-stream-begin", async (event, arg) => {
+  if (!isTrustedAppSender(event)) throw new Error("not_allowed");
+  const config = readConfig();
+  if (!config.enabled) return null;
+  const { folderName, totalBytes } = arg ?? {};
+  if (!isSizeNumber(totalBytes)) throw new Error("invalid_size");
+  const rawFolderName = typeof folderName === "string" ? folderName : "";
+  const safeName = sanitizeFileName(rawFolderName, "folder");
+  await fs.promises.mkdir(config.dir, { recursive: true });
+  await ensureFreeSpace(config.dir, totalBytes);
+  const handle = streamHandle();
+  const tmpRoot = path.join(config.dir, `.owlsend-tmp-${handle.slice(0, 8)}`);
+  await fs.promises.mkdir(tmpRoot);
+  activeStreams.set(handle, {
+    kind: "autosave-folder",
+    dir: config.dir,
+    tmpRoot,
+    rawFolderName,
+    safeName,
+    totalBytes,
+    files: new Map(),
+    written: 0,
+    hasEntries: false,
+  });
+  return { handle };
+});
+
+ipcMain.handle("autosave:folder-stream-write", async (event, arg) => {
+  if (!isTrustedAppSender(event)) throw new Error("not_allowed");
+  const s = activeStreams.get(arg?.handle);
+  if (!s || s.kind !== "autosave-folder") throw new Error("invalid_handle");
+  const parts = folderParts(s, arg.relativePath);
+  if (!parts) throw new Error("invalid_path");
+  const target = resolveWithin(s.tmpRoot, parts);
+  if (!target) throw new Error("invalid_path");
+  let f = s.files.get(arg.relativePath);
+  if (f?.done) throw new Error("duplicate_entry");
+  if (!f) {
+    await fs.promises.mkdir(path.dirname(target), { recursive: true });
+    const fh = await fs.promises.open(target, "wx");
+    f = { fh, written: 0, done: false };
+    s.files.set(arg.relativePath, f);
+  }
+  const buf = chunkBuffer(arg.chunk);
+  await writeAll(f.fh, buf, f.written);
+  f.written += buf.byteLength;
+  s.written += buf.byteLength;
+  s.hasEntries = true;
+});
+
+ipcMain.handle("autosave:folder-stream-file-end", async (event, arg) => {
+  if (!isTrustedAppSender(event)) throw new Error("not_allowed");
+  const s = activeStreams.get(arg?.handle);
+  if (!s || s.kind !== "autosave-folder") throw new Error("invalid_handle");
+  if (!isSizeNumber(arg.size)) throw new Error("invalid_size");
+  let f = s.files.get(arg.relativePath);
+  if (!f) {
+    // Zero-byte entries never receive a write chunk; create the empty file now.
+    if (arg.size !== 0) throw new Error("invalid_handle");
+    const parts = folderParts(s, arg.relativePath);
+    if (!parts) throw new Error("invalid_path");
+    const target = resolveWithin(s.tmpRoot, parts);
+    if (!target) throw new Error("invalid_path");
+    await fs.promises.mkdir(path.dirname(target), { recursive: true });
+    const fh = await fs.promises.open(target, "wx");
+    await fh.close();
+    f = { fh: null, written: 0, done: true };
+    s.files.set(arg.relativePath, f);
+    s.hasEntries = true;
+    return;
+  }
+  if (f.done) throw new Error("invalid_handle");
+  if (f.written !== arg.size) throw new Error("size_mismatch");
+  if (f.fh) await f.fh.close();
+  f.fh = null;
+  f.done = true;
+});
+
+ipcMain.handle("autosave:folder-stream-dir", async (event, arg) => {
+  if (!isTrustedAppSender(event)) throw new Error("not_allowed");
+  const s = activeStreams.get(arg?.handle);
+  if (!s || s.kind !== "autosave-folder") throw new Error("invalid_handle");
+  const parts = folderParts(s, arg.relativePath);
+  if (!parts) return;
+  const target = resolveWithin(s.tmpRoot, parts);
+  if (!target) throw new Error("invalid_path");
+  await fs.promises.mkdir(target, { recursive: true });
+  s.hasEntries = true;
+});
+
+ipcMain.handle("autosave:folder-stream-end", async (event, arg) => {
+  if (!isTrustedAppSender(event)) throw new Error("not_allowed");
+  const s = activeStreams.get(arg?.handle);
+  if (!s || s.kind !== "autosave-folder") throw new Error("invalid_handle");
+  try {
+    for (const f of s.files.values()) {
+      if (!f.done) throw new Error("incomplete_entry");
+    }
+    if (!s.hasEntries) {
+      await abortStream(arg.handle);
+      return { saved: false };
+    }
+    const target = uniqueDir(s.dir, s.safeName);
+    await fs.promises.rename(s.tmpRoot, target);
+    activeStreams.delete(arg.handle);
+    knownSaveRoots.add(path.resolve(s.dir));
+    notifySaved("Saved folder", `${path.basename(target)} (${s.files.size} files)`, target);
+    return { saved: true, path: target };
+  } catch (err) {
+    await abortStream(arg.handle);
+    throw err;
+  }
+});
+
+ipcMain.handle("autosave:folder-stream-abort", async (event, arg) => {
+  if (!isTrustedAppSender(event)) throw new Error("not_allowed");
+  await abortStream(arg?.handle);
+});
+
+// Manual folder save (after pick-save-dir): streaming writer for one file,
+// temp file + rename; write-folder-dir creates empty directories.
+ipcMain.handle("write-folder-file-stream-begin", async (event, arg) => {
+  if (!isTrustedAppSender(event)) throw new Error("not_allowed");
+  if (!lastSaveDir) throw new Error("no_destination");
+  const { relativePath, size } = arg ?? {};
+  if (!isSizeNumber(size)) throw new Error("invalid_size");
+  const parts = safeRelativeParts(relativePath);
+  if (!parts) throw new Error("invalid path");
+  const target = resolveWithin(lastSaveDir, parts);
+  if (!target) throw new Error("invalid path");
+  await fs.promises.mkdir(path.dirname(target), { recursive: true });
+  await ensureFreeSpace(path.dirname(target), size);
+  const handle = streamHandle();
+  const tmpPath = `${target}.${handle.slice(0, 8)}.part`;
+  const fh = await fs.promises.open(tmpPath, "wx");
+  activeStreams.set(handle, {
+    kind: "manual-file",
+    fh,
+    tmpPath,
+    target,
+    expectedSize: size,
+    written: 0,
+  });
+  return { handle };
+});
+
+ipcMain.handle("write-folder-file-stream-chunk", async (event, arg) => {
+  if (!isTrustedAppSender(event)) throw new Error("not_allowed");
+  const s = activeStreams.get(arg?.handle);
+  if (!s || s.kind !== "manual-file" || !s.fh) throw new Error("invalid_handle");
+  const buf = chunkBuffer(arg.chunk);
+  if (s.written + buf.byteLength > s.expectedSize) throw new Error("size_mismatch");
+  await writeAll(s.fh, buf, s.written);
+  s.written += buf.byteLength;
+});
+
+ipcMain.handle("write-folder-file-stream-end", async (event, arg) => {
+  if (!isTrustedAppSender(event)) throw new Error("not_allowed");
+  const s = activeStreams.get(arg?.handle);
+  if (!s || s.kind !== "manual-file" || !s.fh) throw new Error("invalid_handle");
+  if (s.written !== s.expectedSize) {
+    await abortStream(arg.handle);
+    throw new Error("size_mismatch");
+  }
+  await s.fh.close();
+  s.fh = null;
+  await fs.promises.rm(s.target, { force: true });
+  await fs.promises.rename(s.tmpPath, s.target);
+  activeStreams.delete(arg.handle);
+  return true;
+});
+
+ipcMain.handle("write-folder-file-stream-abort", async (event, arg) => {
+  if (!isTrustedAppSender(event)) throw new Error("not_allowed");
+  await abortStream(arg?.handle);
+});
+
+ipcMain.handle("write-folder-dir", async (event, arg) => {
+  if (!isTrustedAppSender(event)) throw new Error("not_allowed");
+  if (!lastSaveDir) throw new Error("no_destination");
+  const parts = safeRelativeParts(arg?.relativePath);
+  if (!parts) throw new Error("invalid path");
+  const target = resolveWithin(lastSaveDir, parts);
+  if (!target) throw new Error("invalid path");
+  await fs.promises.mkdir(target, { recursive: true });
   return true;
 });
 
