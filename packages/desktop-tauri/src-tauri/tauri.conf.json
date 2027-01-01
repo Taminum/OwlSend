@@ -1,8 +1,9 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "OwlSend",
+  "mainBinaryName": "OwlSend",
   "version": "0.3.0",
-  "identifier": "com.owlsend.desktop.spike",
+  "identifier": "com.owlsend.desktop",
   "build": {
     "frontendDist": "../../web/dist"
   },
@@ -17,13 +18,22 @@
   "bundle": {
     "active": true,
     "targets": ["nsis"],
+    "publisher": "OwlSend",
+    "homepage": "https://github.com/Taminum/OwlSend",
+    "shortDescription": "OwlSend — private peer-to-peer file transfer",
+    "longDescription": "OwlSend is a Windows desktop client for private peer-to-peer file and folder transfers between devices.",
     "icon": ["icons/32x32.png", "icons/128x128.png", "icons/128x128@2x.png", "icons/icon.ico"],
     "windows": {
       "webviewInstallMode": {
-        "type": "downloadBootstrapper"
+        "type": "downloadBootstrapper",
+        "silent": true
       },
       "nsis": {
-        "installMode": "currentUser"
+        "installMode": "currentUser",
+        "languages": ["English", "Russian"],
+        "installerIcon": "icons/icon.ico",
+        "uninstallerIcon": "icons/icon.ico",
+        "installerHooks": "nsis/hooks.nsh"
       }
     }
   }
