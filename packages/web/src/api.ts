@@ -1,16 +1,23 @@
 // Typed client for the accounts API. All requests send the session cookie
 // (credentials: "include"); the API allows this origin with CORS credentials.
 
+import { getRuntimeServerUrl } from "./runtimeConfig";
+
 // In production the API is same-origin behind the reverse proxy (Caddy proxies
 // /api), so derive it from the current origin. That keeps the built web image
 // domain-agnostic — one prebuilt image serves any deployment, no VITE_API_URL
 // baked in. A build-time VITE_API_URL still wins (the dev docker-compose runs
 // the API on a separate port); `vite dev` has no proxy either, so fall back to
 // the local API port there.
+// The Tauri shell loads the UI from its bundled origin and points at the
+// server address configured in the app (runtime config set before App loads).
 // `||`, not `??`: a Docker build arg that's declared but left empty inlines an
 // empty string, and `"" ?? x` keeps the empty string (defeating the fallback and
 // making the app POST to a path with no /api prefix). `||` treats "" as "unset".
+const runtimeServer = getRuntimeServerUrl();
+
 export const API_URL =
+  (runtimeServer ? `${runtimeServer}/api` : "") ||
   import.meta.env.VITE_API_URL ||
   (import.meta.env.DEV || typeof window === "undefined"
     ? "http://localhost:8081"

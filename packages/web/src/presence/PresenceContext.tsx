@@ -15,6 +15,13 @@ import { useAuth } from "../auth/AuthContext";
 import { nativeStreamingAvailable, type AutoSaveConfig } from "../transfer/native";
 import { humanReason, TransferError } from "../transfer/errors";
 import {
+  notifyTransferComplete,
+  notifyTransferError,
+  notifyTransferStart,
+} from "../notifications";
+import { reportTransferStatus } from "../desktopStatus";
+import { formatBytes } from "../format";
+import {
   transferReasonText,
   type Transfer,
   type FolderTransfer,
@@ -107,6 +114,8 @@ export function PresenceProvider({ children, onTransferComplete }: Props) {
     for (const release of pending) void release().catch(() => {});
   }, []);
   const autoSaveEnabledRef = useRef(false);
+  const notifiedReceiveStartRef = useRef<Set<string>>(new Set());
+  const statusSourceRef = useRef(`presence-${Math.random().toString(36).slice(2)}`);
   const activeSendsRef = useRef<Map<string, { name: string; size: number; peerId: string | null }>>(
     new Map(),
   );
@@ -146,6 +155,48 @@ export function PresenceProvider({ children, onTransferComplete }: Props) {
   const [onlineDevices, setOnlineDevices] = useState<Set<string>>(new Set());
   const [folders, setFolders] = useState<FolderTransfer[]>([]);
   const [paused, setPaused] = useState(false);
+
+  const activeTransfers = transfers.filter(
+    (t) =>
+      !t.failed &&
+      !t.canceled &&
+      !t.blob &&
+      !t.savedPath &&
+      (t.direction === "send" ? t.size === 0 || t.transferred < t.size : true),
+  );
+  const activeFolders = folders.filter((f) => !f.done && !f.failed && !f.canceled);
+  const activeCount = activeTransfers.length + activeFolders.length;
+  const totalBytes =
+    activeTransfers.reduce((sum, t) => sum + t.size, 0) +
+    activeFolders.reduce((sum, f) => sum + f.totalBytes, 0);
+  const doneBytes =
+    activeTransfers.reduce((sum, t) => sum + t.transferred, 0) +
+    activeFolders.reduce((sum, f) => sum + f.bytesTransferred, 0);
+  const percent = totalBytes > 0 ? Math.round((doneBytes / totalBytes) * 100) : 0;
+  const receivingActive =
+    activeTransfers.some((t) => t.direction === "receive") ||
+    activeFolders.some((f) => f.direction === "receive");
+  const statusLabel =
+    activeCount === 0
+      ? "No active transfers"
+      : `${receivingActive ? "Receiving" : "Sending"} ${activeCount} ${
+          activeCount === 1 ? "transfer" : "transfers"
+        }${totalBytes > 0 ? ` · ${percent}%` : ""}`;
+
+  useEffect(() => {
+    const source = statusSourceRef.current;
+    reportTransferStatus(
+      source,
+      activeCount > 0 ? { active: activeCount, label: statusLabel, percent } : null,
+    );
+  }, [activeCount, statusLabel, percent]);
+
+  useEffect(
+    () => () => {
+      reportTransferStatus(statusSourceRef.current, null);
+    },
+    [],
+  );
 
   const upsertFolder = useCallback(
     (folderId: string, update: Partial<FolderTransfer> & Pick<FolderTransfer, "folderId">) => {
@@ -206,6 +257,7 @@ export function PresenceProvider({ children, onTransferComplete }: Props) {
       setFolders([]);
       setTransfers([]);
       setPaused(false);
+      notifiedReceiveStartRef.current.clear();
       return;
     }
 
@@ -324,6 +376,7 @@ export function PresenceProvider({ children, onTransferComplete }: Props) {
       const text = transferReasonText(reason);
       for (const [id, meta] of activeSendsRef.current) {
         upsertTransfer(id, { id, failed: true, canceled: false, reason: text });
+        notifyTransferError("send", meta.name, text);
         completeRef.current?.({
           id,
           name: meta.name,
@@ -340,6 +393,7 @@ export function PresenceProvider({ children, onTransferComplete }: Props) {
       if (fm) {
         activeFolderRef.current = null;
         upsertFolder(fm.folderId, { folderId: fm.folderId, failed: true, canceled: false, reason: text });
+        notifyTransferError("send", fm.folderName, text);
         completeRef.current?.({
           id: fm.folderId,
           name: folderHistoryName(fm.folderName, fm.totalFiles),
@@ -370,6 +424,7 @@ export function PresenceProvider({ children, onTransferComplete }: Props) {
       transitioningRef.current = false;
       setCallStatus("idle");
       setCallError(CALL_FAILURE_MESSAGES[reason]);
+      notifyTransferError(undefined, undefined, CALL_FAILURE_MESSAGES[reason]);
       pendingFilesRef.current = [];
       pendingFolderRef.current = null;
       const q = queueRef.current;
@@ -383,10 +438,14 @@ export function PresenceProvider({ children, onTransferComplete }: Props) {
         setActivePeerId(null);
       }
     };
-    peer.onError = (message) => setCallError(message);
+    peer.onError = (message) => {
+      setCallError(message);
+      notifyTransferError(undefined, undefined, message);
+    };
     peer.onSendStart = ({ id, name, size }) => {
       activeSendsRef.current.set(id, { name, size, peerId: counterpartUserId() });
       upsertTransfer(id, { id, name, size, direction: "send", transferred: 0 });
+      notifyTransferStart("send", name, formatBytes(size));
     };
     peer.onSendProgress = ({ id, sent, total }) => {
       if (shouldUpdateProgress(id, sent >= total)) upsertTransfer(id, { id, transferred: sent, size: total });
@@ -417,6 +476,7 @@ export function PresenceProvider({ children, onTransferComplete }: Props) {
           counterpartUserId: peerId,
           status: "completed",
         });
+        notifyTransferComplete(name, formatBytes(size), "send");
       } else {
         const reason = transferReasonText(receipt.reason, receipt.canceled);
         upsertTransfer(id, {
@@ -437,10 +497,15 @@ export function PresenceProvider({ children, onTransferComplete }: Props) {
           status: "failed",
           reason,
         });
+        if (!receipt.canceled) notifyTransferError("send", name, reason);
       }
       setPaused(false);
     };
     peer.onReceiveProgress = ({ id, received, total, name }) => {
+      if (!notifiedReceiveStartRef.current.has(id)) {
+        notifiedReceiveStartRef.current.add(id);
+        notifyTransferStart("receive", name || undefined, formatBytes(total));
+      }
       if (shouldUpdateProgress(id, received >= total)) {
         upsertTransfer(id, {
           id,
@@ -497,6 +562,9 @@ export function PresenceProvider({ children, onTransferComplete }: Props) {
         counterpartUserId: counterpartUserId(),
         status: "completed",
       });
+      if (!file.savedPath) {
+        notifyTransferComplete(file.name, formatBytes(file.size), "receive");
+      }
     };
     peer.onFolderStart = (start, direction) => {
       upsertFolder(start.folderId, {
@@ -518,6 +586,11 @@ export function PresenceProvider({ children, onTransferComplete }: Props) {
           peerId: counterpartUserId(),
         };
       }
+      notifyTransferStart(
+        direction,
+        start.folderName,
+        `${start.totalFiles} ${start.totalFiles === 1 ? "file" : "files"}`,
+      );
     };
     peer.onFolderProgress = (p) => {
       if (shouldUpdateProgress(p.folderId, p.filesDone >= p.totalFiles)) {
@@ -559,6 +632,12 @@ export function PresenceProvider({ children, onTransferComplete }: Props) {
           counterpartUserId: peerId,
           status: "completed",
         });
+        notifyTransferComplete(
+          folderName,
+          `${receipt.totalFiles} ${receipt.totalFiles === 1 ? "file" : "files"}`,
+          "send",
+          receipt.totalFiles,
+        );
       } else {
         const reason = transferReasonText(receipt.reason, receipt.canceled);
         upsertFolder(folderId, {
@@ -582,6 +661,7 @@ export function PresenceProvider({ children, onTransferComplete }: Props) {
           status: "failed",
           reason,
         });
+        if (!receipt.canceled) notifyTransferError("send", folderName, reason);
       }
       setPaused(false);
     };
@@ -607,6 +687,15 @@ export function PresenceProvider({ children, onTransferComplete }: Props) {
         counterpartUserId: counterpartUserId(),
         status: "completed",
       });
+      if (!folder.savedPath) {
+        const folderCount = folder.totalFiles ?? folder.files.length;
+        notifyTransferComplete(
+          `${folder.folderName}/`,
+          `${folderCount} files`,
+          "receive",
+          folderCount,
+        );
+      }
       // Desktop auto-save: new shells streamed into the folder during receive
       // (savedPath is set). An older shell only gets a bounded whole-tree fallback.
       const native = typeof window !== "undefined" ? window.owlsend : undefined;
@@ -639,6 +728,7 @@ export function PresenceProvider({ children, onTransferComplete }: Props) {
     };
     peer.onReceiveAborted = (info) => {
       const reason = transferReasonText(info.reason, info.canceled);
+      if (!info.canceled) notifyTransferError("receive", undefined, reason);
       const ids = new Set(info.entryIds);
       if (ids.size > 0) {
         setTransfers((prev) =>

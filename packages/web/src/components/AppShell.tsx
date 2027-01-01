@@ -1,5 +1,6 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useAuth } from "../auth/AuthContext";
+import { clearDeepLinkHash, parseDeepLinkHash, setPendingPairCode } from "../deepLinks";
 import { usePresence } from "../presence/PresenceContext";
 import type { CompletedTransfer } from "../transfers";
 import {
@@ -61,11 +62,49 @@ export function AppShell({
   historyKey: number;
 }) {
   const { user } = useAuth();
-  const [view, setView] = useState<View>(
-    /receive=/.test(window.location.hash) ? "receive" : "send",
-  );
+  const [view, setView] = useState<View>(() => {
+    const link = parseDeepLinkHash(window.location.hash);
+    if (link?.action === "receive") return "receive";
+    if (link?.action === "pair") return "settings";
+    return /receive=/.test(window.location.hash) ? "receive" : "send";
+  });
   const [collapsed, setCollapsed] = useState(false);
   const [sendMode, setSendMode] = useState<SendMode>("files");
+
+  useEffect(() => {
+    const handleHash = () => {
+      const link = parseDeepLinkHash(window.location.hash);
+      if (!link) return;
+      clearDeepLinkHash();
+      if (link.action === "receive") {
+        setView("receive");
+        window.dispatchEvent(new CustomEvent("owlsend-receive-code", { detail: link.code }));
+      } else {
+        setPendingPairCode(link.code);
+        setView("settings");
+        window.dispatchEvent(new CustomEvent("owlsend-pair-code", { detail: link.code }));
+      }
+    };
+    const onNavigate = (event: Event) => {
+      const detail = (event as CustomEvent).detail;
+      if (
+        detail === "send" ||
+        detail === "receive" ||
+        detail === "contacts" ||
+        detail === "history" ||
+        detail === "settings"
+      ) {
+        setView(detail);
+      }
+    };
+    handleHash();
+    window.addEventListener("hashchange", handleHash);
+    window.addEventListener("owlsend-navigate", onNavigate);
+    return () => {
+      window.removeEventListener("hashchange", handleHash);
+      window.removeEventListener("owlsend-navigate", onNavigate);
+    };
+  }, []);
 
   const navItems: { id: View; label: string; icon: React.ReactNode }[] = [
     { id: "send", label: "Send", icon: <SendIcon size={18} /> },

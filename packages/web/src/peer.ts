@@ -31,6 +31,7 @@ import type {
   SendStart,
 } from "./transfer/types";
 import { getIceServers, primeIceServers } from "./iceConfig";
+import { getRuntimeServerUrl, signalingUrlForServer } from "./runtimeConfig";
 
 // Spike/e2e test hook: lets tests wait for the async TURN credential fetch
 // before creating a peer connection (the production flow primes it in the
@@ -42,7 +43,9 @@ if (
   (window as unknown as { __owlsendPrimeIce?: typeof primeIceServers }).__owlsendPrimeIce = primeIceServers;
 }
 
+const runtimeServer = getRuntimeServerUrl();
 const DEFAULT_SIGNALING_URL =
+  (runtimeServer ? signalingUrlForServer(runtimeServer) : null) ||
   import.meta.env.VITE_SIGNALING_URL ||
   (import.meta.env.DEV || typeof window === "undefined"
     ? "ws://localhost:8080"

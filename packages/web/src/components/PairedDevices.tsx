@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { api, ApiError, type ApiDevice } from "../api";
+import { takePendingPairCode } from "../deepLinks";
 
 function relativeTime(iso: string): string {
   const mins = Math.round((Date.now() - new Date(iso).getTime()) / 60000);
@@ -32,6 +33,40 @@ export function PairedDevices() {
   useEffect(() => {
     void load();
   }, [load]);
+
+  // Deep link owlsend://pair?code=... (or #pair=CODE): open the approval form
+  // prefilled and look the code up so the user sees what they are approving.
+  // Approval itself always stays an explicit click.
+  useEffect(() => {
+    const openWithCode = (raw: string) => {
+      const clean = raw.replace(/\D/g, "").slice(0, 6);
+      if (clean.length !== 6) return;
+      setLinking(true);
+      setCodeInput(clean);
+      setInfo(null);
+      setError(null);
+      setBusy(true);
+      void api
+        .pairingInfo(clean)
+        .then((res) => setInfo(res))
+        .catch((err) => {
+          setError(
+            err instanceof ApiError && err.code === "not_found_or_expired"
+              ? "That code isn't valid or has expired."
+              : "Couldn't check that code.",
+          );
+        })
+        .finally(() => setBusy(false));
+    };
+    const pending = takePendingPairCode();
+    if (pending) openWithCode(pending);
+    const onPair = (event: Event) => {
+      takePendingPairCode();
+      openWithCode(String((event as CustomEvent).detail || ""));
+    };
+    window.addEventListener("owlsend-pair-code", onPair);
+    return () => window.removeEventListener("owlsend-pair-code", onPair);
+  }, []);
 
   const code = codeInput.replace(/\D/g, "").slice(0, 6);
 

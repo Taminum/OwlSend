@@ -19,6 +19,45 @@ export interface StreamEndResult {
   path?: string;
 }
 
+export type CloseBehavior = "tray" | "quit";
+
+export interface DesktopSettings {
+  serverUrl: string | null;
+  closeBehavior: CloseBehavior;
+  privacyMode: boolean;
+}
+
+export interface AppConfig {
+  serverUrl: string | null;
+}
+
+export interface ServerResult {
+  ok: boolean;
+  url?: string;
+  error?: string;
+}
+
+export interface AutostartStatus {
+  enabled: boolean;
+  registered: boolean;
+  command?: string | null;
+  matchesCurrentExe: boolean;
+}
+
+export interface TransferNotifyPayload {
+  kind: "start" | "complete" | "error";
+  direction?: "send" | "receive";
+  name?: string;
+  size?: string;
+  count?: number;
+  reason?: string;
+}
+
+export interface TransferStatusPayload {
+  active: number;
+  label?: string;
+}
+
 // Tauri/desktop native save dialog + streaming write (manual single-file save).
 export interface NativeStreamSave {
   begin: (name: string) => Promise<StreamBeginResult | null>;
@@ -34,6 +73,16 @@ export interface OwlSendNative {
   pickFiles?: () => Promise<File[] | null>;
   pickFolder?: () => Promise<{ folderName: string; entries: { relativePath: string; file: File }[]; dirs?: string[] } | null>;
   notify?: (title: string, body: string) => Promise<void>;
+  notifyTransfer?: (event: TransferNotifyPayload) => Promise<void>;
+  appConfig?: () => Promise<AppConfig>;
+  settingsGet?: () => Promise<DesktopSettings>;
+  settingsSet?: (patch: { closeBehavior?: CloseBehavior; privacyMode?: boolean }) => Promise<DesktopSettings>;
+  serverGet?: () => Promise<string | null>;
+  serverTest?: (url: string) => Promise<ServerResult>;
+  serverSet?: (url: string) => Promise<ServerResult>;
+  autostartGet?: () => Promise<AutostartStatus>;
+  autostartSet?: (enabled: boolean) => Promise<AutostartStatus>;
+  setTransferStatus?: (status: TransferStatusPayload) => Promise<void>;
   pickSaveDir: () => Promise<string | null>;
   // Legacy whole-bytes writers (kept for an older shell / small files).
   writeFolderFile: (arg: { relativePath: string; bytes: Uint8Array }) => Promise<boolean>;

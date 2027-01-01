@@ -392,6 +392,38 @@
         },
       }),
     notify: (title, body) => invoke("notify", { title: String(title), body: String(body) }),
+    appConfig: () => invoke("app_config"),
+    settingsGet: () => invoke("settings_get"),
+    settingsSet: (patch) =>
+      invoke("settings_set", {
+        patch: {
+          closeBehavior: patch && patch.closeBehavior ? String(patch.closeBehavior) : undefined,
+          privacyMode: patch && typeof patch.privacyMode === "boolean" ? patch.privacyMode : undefined,
+        },
+      }),
+    serverGet: () => invoke("server_get"),
+    serverTest: (url) => invoke("server_test", { url: String(url ?? "") }),
+    serverSet: (url) => invoke("server_set", { url: String(url ?? "") }),
+    autostartGet: () => invoke("autostart_get"),
+    autostartSet: (enabled) => invoke("autostart_set", { enabled: Boolean(enabled) }),
+    setTransferStatus: (status) =>
+      invoke("tray_set_status", {
+        status: {
+          active: Number(status && status.active) || 0,
+          label: status && status.label ? String(status.label) : null,
+        },
+      }),
+    notifyTransfer: (event) =>
+      invoke("notify_transfer", {
+        event: {
+          kind: String((event && event.kind) || ""),
+          direction: event && event.direction ? String(event.direction) : null,
+          name: event && event.name ? String(event.name) : null,
+          size: event && event.size ? String(event.size) : null,
+          count: event && typeof event.count === "number" ? event.count : null,
+          reason: event && event.reason ? String(event.reason) : null,
+        },
+      }),
     openExternal: (url) => invoke("open_external", { url: String(url) }),
   };
 })();

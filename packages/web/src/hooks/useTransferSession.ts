@@ -1,7 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { PeerConnection, type ConnectionType } from "../peer";
 import { SpeedTracker } from "../speedTracker";
-import { notifyTransferComplete } from "../notifications";
+import {
+  notifyTransferComplete,
+  notifyTransferError,
+  notifyTransferStart,
+} from "../notifications";
+import { reportTransferStatus } from "../desktopStatus";
 import { formatBytes } from "../format";
 import type { FolderEntry } from "../fileTransfer";
 import { TransferError } from "../transfer/errors";
@@ -21,6 +26,8 @@ export function useTransferSession(onComplete?: (t: CompletedTransfer) => void) 
   // Sends that have started but not finished — used to record failures on disconnect.
   const activeSends = useRef<Map<string, { name: string; size: number }>>(new Map());
   const activeFolder = useRef<{ folderId: string; folderName: string; totalFiles: number; totalBytes: number } | null>(null);
+  const notifiedReceiveStartRef = useRef<Set<string>>(new Set());
+  const statusSourceRef = useRef(`code-${Math.random().toString(36).slice(2)}`);
   // Release callbacks for received artifacts (OPFS staging / native temp dirs).
   const releasesRef = useRef<Set<() => Promise<void>>>(new Set());
   const autoSaveEnabledRef = useRef(false);
@@ -50,6 +57,48 @@ export function useTransferSession(onComplete?: (t: CompletedTransfer) => void) 
   const [folders, setFolders] = useState<FolderTransfer[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [paused, setPaused] = useState(false);
+
+  const activeTransfers = transfers.filter(
+    (t) =>
+      !t.failed &&
+      !t.canceled &&
+      !t.blob &&
+      !t.savedPath &&
+      (t.direction === "send" ? t.size === 0 || t.transferred < t.size : true),
+  );
+  const activeFolders = folders.filter((f) => !f.done && !f.failed && !f.canceled);
+  const activeCount = activeTransfers.length + activeFolders.length;
+  const totalBytes =
+    activeTransfers.reduce((sum, t) => sum + t.size, 0) +
+    activeFolders.reduce((sum, f) => sum + f.totalBytes, 0);
+  const doneBytes =
+    activeTransfers.reduce((sum, t) => sum + t.transferred, 0) +
+    activeFolders.reduce((sum, f) => sum + f.bytesTransferred, 0);
+  const percent = totalBytes > 0 ? Math.round((doneBytes / totalBytes) * 100) : 0;
+  const receivingActive =
+    activeTransfers.some((t) => t.direction === "receive") ||
+    activeFolders.some((f) => f.direction === "receive");
+  const statusLabel =
+    activeCount === 0
+      ? "No active transfers"
+      : `${receivingActive ? "Receiving" : "Sending"} ${activeCount} ${
+          activeCount === 1 ? "transfer" : "transfers"
+        }${totalBytes > 0 ? ` · ${percent}%` : ""}`;
+
+  useEffect(() => {
+    const source = statusSourceRef.current;
+    reportTransferStatus(
+      source,
+      activeCount > 0 ? { active: activeCount, label: statusLabel, percent } : null,
+    );
+  }, [activeCount, statusLabel, percent]);
+
+  useEffect(
+    () => () => {
+      reportTransferStatus(statusSourceRef.current, null);
+    },
+    [],
+  );
 
   // Per-transfer rolling-window speed trackers, for the live speed + ETA + sparkline.
   const trackerRef = useRef<Map<string, SpeedTracker>>(new Map());
@@ -167,6 +216,7 @@ export function useTransferSession(onComplete?: (t: CompletedTransfer) => void) 
         // Any send still in flight failed — record it with the reason.
         for (const [id, meta] of activeSends.current) {
           upsert(id, { id, failed: true, canceled: false, reason: text });
+          notifyTransferError("send", meta.name, text);
           completeRef.current?.({
             id,
             name: meta.name,
@@ -182,6 +232,7 @@ export function useTransferSession(onComplete?: (t: CompletedTransfer) => void) 
         if (fm) {
           activeFolder.current = null;
           upsertFolder(fm.folderId, { folderId: fm.folderId, failed: true, canceled: false, reason: text });
+          notifyTransferError("send", fm.folderName, text);
           completeRef.current?.({
             id: fm.folderId,
             name: folderHistoryName(fm.folderName, fm.totalFiles),
@@ -193,10 +244,14 @@ export function useTransferSession(onComplete?: (t: CompletedTransfer) => void) 
           });
         }
       };
-      peer.onError = (m) => setError(m);
+      peer.onError = (m) => {
+        setError(m);
+        notifyTransferError(undefined, undefined, m);
+      };
       peer.onSendStart = ({ id, name, size }) => {
         activeSends.current.set(id, { name, size });
         upsert(id, { id, name, size, direction: "send", transferred: 0 });
+        notifyTransferStart("send", name, formatBytes(size));
       };
       peer.onSendProgress = ({ id, sent, total }) => {
         if (shouldUpdateProgress(id, sent >= total)) upsert(id, { id, transferred: sent, size: total });
@@ -225,6 +280,7 @@ export function useTransferSession(onComplete?: (t: CompletedTransfer) => void) 
             counterpartUserId: null,
             status: "completed",
           });
+          notifyTransferComplete(name, formatBytes(size), "send");
         } else {
           const reason = reasonText(receipt.reason, receipt.canceled);
           upsert(id, {
@@ -245,9 +301,14 @@ export function useTransferSession(onComplete?: (t: CompletedTransfer) => void) 
             status: "failed",
             reason,
           });
+          if (!receipt.canceled) notifyTransferError("send", name, reason);
         }
       };
       peer.onReceiveProgress = ({ id, received, total, name }) => {
+        if (!notifiedReceiveStartRef.current.has(id)) {
+          notifiedReceiveStartRef.current.add(id);
+          notifyTransferStart("receive", name || undefined, formatBytes(total));
+        }
         if (shouldUpdateProgress(id, received >= total)) {
           upsert(id, {
             id,
@@ -284,7 +345,7 @@ export function useTransferSession(onComplete?: (t: CompletedTransfer) => void) 
           counterpartUserId: null,
           status: "completed",
         });
-        notifyTransferComplete(file.name, formatBytes(file.size));
+        notifyTransferComplete(file.name, formatBytes(file.size), "receive");
       };
       peer.onFolderStart = (start, direction) => {
         upsertFolder(start.folderId, {
@@ -306,6 +367,11 @@ export function useTransferSession(onComplete?: (t: CompletedTransfer) => void) 
             totalBytes: start.totalBytes,
           };
         }
+        notifyTransferStart(
+          direction,
+          start.folderName,
+          `${start.totalFiles} ${start.totalFiles === 1 ? "file" : "files"}`,
+        );
       };
       peer.onFolderProgress = (p) => {
         if (shouldUpdateProgress(p.folderId, p.filesDone >= p.totalFiles)) {
@@ -346,6 +412,12 @@ export function useTransferSession(onComplete?: (t: CompletedTransfer) => void) 
             counterpartUserId: null,
             status: "completed",
           });
+          notifyTransferComplete(
+            folderName,
+            `${receipt.totalFiles} ${receipt.totalFiles === 1 ? "file" : "files"}`,
+            "send",
+            receipt.totalFiles,
+          );
         } else {
           const reason = reasonText(receipt.reason, receipt.canceled);
           upsertFolder(folderId, {
@@ -369,6 +441,7 @@ export function useTransferSession(onComplete?: (t: CompletedTransfer) => void) 
             status: "failed",
             reason,
           });
+          if (!receipt.canceled) notifyTransferError("send", folderName, reason);
         }
         setPaused(false);
       };
@@ -386,10 +459,17 @@ export function useTransferSession(onComplete?: (t: CompletedTransfer) => void) 
           legacy: folder.legacy,
           savedPath: folder.savedPath,
         });
-        notifyTransferComplete(`${folder.folderName}/`, `${folder.totalFiles ?? folder.files.length} files`);
+        const folderCount = folder.totalFiles ?? folder.files.length;
+        notifyTransferComplete(
+          `${folder.folderName}/`,
+          `${folderCount} files`,
+          "receive",
+          folderCount,
+        );
       };
       peer.onReceiveAborted = (info) => {
         const reason = reasonText(info.reason, info.canceled);
+        if (!info.canceled) notifyTransferError("receive", undefined, reason);
         markReceiveAborted(info.entryIds, Boolean(info.canceled), reason);
         if (info.folderId) {
           upsertFolder(info.folderId, {
@@ -479,6 +559,7 @@ export function useTransferSession(onComplete?: (t: CompletedTransfer) => void) 
     peerRef.current = null;
     activeFolder.current = null;
     activeSends.current.clear();
+    notifiedReceiveStartRef.current.clear();
     trackerRef.current.clear();
     releaseAll();
     setConnected(false);
