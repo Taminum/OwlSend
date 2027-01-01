@@ -317,7 +317,15 @@
 
   window.owlsend = {
     isDesktop: true,
+    isTauri: true,
     __tauriSpike: true,
+    // Session tokens live in the Windows Credential Manager, keyed by the API
+    // server base URL. Never localStorage/sessionStorage; no token is logged.
+    credentials: {
+      get: (server) => invoke("credentials_get", { server: String(server || "") }),
+      set: (server, token) => invoke("credentials_set", { server: String(server || ""), token: String(token || "") }),
+      delete: (server) => invoke("credentials_delete", { server: String(server || "") }),
+    },
     streamSave: {
       begin: async (name) => {
         const res = await invoke("pick_save_file", { suggestedName: name || "download.bin" });

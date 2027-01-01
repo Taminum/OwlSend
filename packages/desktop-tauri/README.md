@@ -26,6 +26,13 @@ when the system drive is short on space.
   bundled origin. It exposes `window.owlsend` (`streamSave`, `pickFiles`,
   `pickFolder`, `pickSaveDir`, `writeFolderFile`, `showInFolder`, `notify`,
   `openExternal`, device/auto-save helpers) and reads files in 4 MiB blocks.
+- Accounts use `Authorization: Bearer` instead of the web session cookie
+  (cross-site `tauri.localhost` → API cookies are blocked by `SameSite=Lax`).
+  `src-tauri/src/credentials.rs` stores the token in the Windows Credential
+  Manager (Generic credential `owlsend.auth:<canonical API base URL>`, via
+  `keyring`) and exposes `credentials_get`/`credentials_set`/
+  `credentials_delete` through `window.owlsend.credentials`. See
+  `docs/api-auth.md` for the full native auth contract.
 - Received file chunks are written through a per-launch token-authenticated
   loopback WebSocket (`127.0.0.1:0`, exact Origin check, 16 MiB window, ack
   every 1 MiB) to a Rust file handle created by a native dialog/command. Raw

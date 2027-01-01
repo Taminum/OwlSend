@@ -81,6 +81,18 @@ model PairingRequest {
   @@map("pairing_requests")
 }
 
+// Session JWTs revoked by logout before their natural expiry (keyed by the
+// token's jti claim). Rows are pruned once the token would have expired anyway.
+model RevokedToken {
+  id        String   @id @default(cuid())
+  jti       String   @unique
+  expiresAt DateTime @map("expires_at")
+  createdAt DateTime @default(now()) @map("created_at")
+
+  @@index([expiresAt])
+  @@map("revoked_tokens")
+}
+
 // A directed edge owner -> contact. Mutual acceptance is modelled by inserting
 // the reverse edge when the other side accepts, so a user can't be silently
 // added to someone's contacts without their own matching edge existing.

@@ -3,6 +3,7 @@ import cookie from "@fastify/cookie";
 import cors from "@fastify/cors";
 import jwt from "@fastify/jwt";
 import { env } from "./env";
+import { resolveCorsOrigins } from "./cors";
 import { registerHealthRoutes } from "./routes/health";
 import { registerAuthRoutes } from "./routes/auth";
 import { registerContactRoutes } from "./routes/contacts";
@@ -22,10 +23,10 @@ async function main(): Promise<void> {
     trustProxy: env.TRUSTED_PROXIES.length > 0 ? env.TRUSTED_PROXIES : false,
   });
 
-  const webOrigins = env.WEB_ORIGIN.split(",")
-    .map((origin) => origin.trim())
-    .filter(Boolean);
-  await app.register(cors, { origin: webOrigins, credentials: true });
+  // Web origins come from WEB_ORIGIN; the bundled Tauri shell origins are
+  // always allowed (it authenticates with Bearer tokens, not cookies).
+  const corsOrigins = resolveCorsOrigins(env.WEB_ORIGIN);
+  await app.register(cors, { origin: corsOrigins, credentials: true });
   await app.register(cookie);
   // JWT is read from / written to an httpOnly cookie rather than a header, so an
   // injected script can't read the session token.
