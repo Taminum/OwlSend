@@ -172,6 +172,19 @@ export function PresenceProvider({ children, onTransferComplete }: Props) {
   );
   const folderHistoryName = (name: string, count: number) => `${name}/ (${count} files)`;
 
+  // Coalesce per-chunk progress renders to ~15 Hz (visible windows otherwise
+  // become frame-bound around 4 MiB/s); the final value is always flushed.
+  const lastProgressUiRef = useRef<Map<string, number>>(new Map());
+  const shouldUpdateProgress = useCallback((id: string, done: boolean) => {
+    const now = performance.now();
+    const last = lastProgressUiRef.current.get(id) ?? 0;
+    if (done || now - last >= 66) {
+      lastProgressUiRef.current.set(id, now);
+      return true;
+    }
+    return false;
+  }, []);
+
   const upsertTransfer = useCallback((id: string, update: Partial<Transfer> & Pick<Transfer, "id">) => {
     setTransfers((prev) => {
       const existing = prev.find((t) => t.id === id);
@@ -199,7 +212,7 @@ export function PresenceProvider({ children, onTransferComplete }: Props) {
     let cancelled = false;
     const peer = new PeerConnection();
     peerRef.current = peer;
-    if (import.meta.env.DEV || import.meta.env.VITE_TEST_HOOKS === "1") {
+    if (import.meta.env.DEV || import.meta.env.VITE_TEST_HOOKS === "1" || window.owlsend?.__tauriSpike) {
       (window as unknown as { __peer?: PeerConnection }).__peer = peer;
     }
     peer.setAutoSaveConfig(autoSaveEnabledRef.current);
@@ -376,7 +389,7 @@ export function PresenceProvider({ children, onTransferComplete }: Props) {
       upsertTransfer(id, { id, name, size, direction: "send", transferred: 0 });
     };
     peer.onSendProgress = ({ id, sent, total }) => {
-      upsertTransfer(id, { id, transferred: sent, size: total });
+      if (shouldUpdateProgress(id, sent >= total)) upsertTransfer(id, { id, transferred: sent, size: total });
     };
     peer.onSendReceipt = (receipt) => {
       const { id, name, size, ok } = receipt;
@@ -427,14 +440,17 @@ export function PresenceProvider({ children, onTransferComplete }: Props) {
       }
       setPaused(false);
     };
-    peer.onReceiveProgress = ({ id, received, total, name }) =>
-      upsertTransfer(id, {
-        id,
-        transferred: received,
-        size: total,
-        direction: "receive",
-        ...(name ? { name } : {}),
-      });
+    peer.onReceiveProgress = ({ id, received, total, name }) => {
+      if (shouldUpdateProgress(id, received >= total)) {
+        upsertTransfer(id, {
+          id,
+          transferred: received,
+          size: total,
+          direction: "receive",
+          ...(name ? { name } : {}),
+        });
+      }
+    };
     peer.onIncomingFile = (file) => {
       if (file.release) releasesRef.current.add(file.release);
       upsertTransfer(file.id, {
@@ -504,13 +520,15 @@ export function PresenceProvider({ children, onTransferComplete }: Props) {
       }
     };
     peer.onFolderProgress = (p) => {
-      upsertFolder(p.folderId, {
-        folderId: p.folderId,
-        filesDone: p.filesDone,
-        bytesTransferred: p.bytesTransferred,
-        totalFiles: p.totalFiles,
-        totalBytes: p.totalBytes,
-      });
+      if (shouldUpdateProgress(p.folderId, p.filesDone >= p.totalFiles)) {
+        upsertFolder(p.folderId, {
+          folderId: p.folderId,
+          filesDone: p.filesDone,
+          bytesTransferred: p.bytesTransferred,
+          totalFiles: p.totalFiles,
+          totalBytes: p.totalBytes,
+        });
+      }
     };
     peer.onFolderReceipt = (receipt) => {
       const { folderId, folderName, ok } = receipt;
@@ -583,8 +601,8 @@ export function PresenceProvider({ children, onTransferComplete }: Props) {
       });
       completeRef.current?.({
         id: folder.folderId,
-        name: folderHistoryName(folder.folderName, folder.files.length),
-        size: folder.files.reduce((n, f) => n + f.blob.size, 0),
+        name: folderHistoryName(folder.folderName, folder.totalFiles ?? folder.files.length),
+        size: folder.totalBytes ?? folder.files.reduce((n, f) => n + f.blob.size, 0),
         direction: "receive",
         counterpartUserId: counterpartUserId(),
         status: "completed",

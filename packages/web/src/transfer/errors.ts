@@ -111,7 +111,6 @@ export function humanReason(reason: string, detail?: string): string {
     case "unexpected_manifest_part":
     case "unexpected_transfer_end":
     case "unexpected_entry_end":
-    case "unexpected_legacy_message":
       return "Protocol error — the other device sent invalid or unexpected data.";
     case "peer_left":
       return "The other device disconnected";
@@ -122,6 +121,10 @@ export function humanReason(reason: string, detail?: string): string {
       return "The source file changed or could not be read during the transfer.";
     case "autosave_disabled":
       return "Auto-save is not enabled on this desktop app.";
+    case "save_cancelled":
+      return "Save cancelled — the transfer was not saved.";
+    case "native_write_failed":
+      return "Failed to save the received file to disk.";
     case "desktop_outdated":
       return "This desktop app is too old for large streaming saves. Update the desktop app.";
     case "save_folder_unsupported":

@@ -5,6 +5,7 @@ import { notifyTransferComplete } from "../notifications";
 import { formatBytes } from "../format";
 import type { FolderEntry } from "../fileTransfer";
 import { TransferError } from "../transfer/errors";
+import { getNative, type AutoSaveConfig } from "../transfer/native";
 import {
   transferReasonText as reasonText,
   type Transfer,
@@ -22,8 +23,26 @@ export function useTransferSession(onComplete?: (t: CompletedTransfer) => void) 
   const activeFolder = useRef<{ folderId: string; folderName: string; totalFiles: number; totalBytes: number } | null>(null);
   // Release callbacks for received artifacts (OPFS staging / native temp dirs).
   const releasesRef = useRef<Set<() => Promise<void>>>(new Set());
+  const autoSaveEnabledRef = useRef(false);
   const completeRef = useRef(onComplete);
   completeRef.current = onComplete;
+
+  useEffect(() => {
+    const native = getNative();
+    if (!native?.isDesktop) return;
+    const apply = (cfg: AutoSaveConfig | null | undefined) => {
+      if (!cfg) return;
+      autoSaveEnabledRef.current = Boolean(cfg.enabled);
+      peerRef.current?.setAutoSaveConfig(autoSaveEnabledRef.current);
+    };
+    const refresh = () => {
+      if (!native.autoSaveGet) return;
+      void native.autoSaveGet().then(apply).catch(() => {});
+    };
+    refresh();
+    window.addEventListener("owlsend-autosave", refresh);
+    return () => window.removeEventListener("owlsend-autosave", refresh);
+  }, []);
 
   const [connected, setConnected] = useState(false);
   const [connectionType, setConnectionType] = useState<ConnectionType>("unknown");
@@ -34,6 +53,19 @@ export function useTransferSession(onComplete?: (t: CompletedTransfer) => void) 
 
   // Per-transfer rolling-window speed trackers, for the live speed + ETA + sparkline.
   const trackerRef = useRef<Map<string, SpeedTracker>>(new Map());
+  // Progress events arrive per 64 KiB chunk. Re-rendering the whole view on each
+  // one makes a visible window frame-bound (~4 MiB/s on a headed browser), so
+  // coalesce UI progress updates to ~15 Hz and always flush the final value.
+  const lastProgressUiRef = useRef<Map<string, number>>(new Map());
+  const shouldUpdateProgress = useCallback((id: string, done: boolean) => {
+    const now = performance.now();
+    const last = lastProgressUiRef.current.get(id) ?? 0;
+    if (done || now - last >= 66) {
+      lastProgressUiRef.current.set(id, now);
+      return true;
+    }
+    return false;
+  }, []);
 
   const releaseAll = useCallback(() => {
     const pending = [...releasesRef.current];
@@ -118,8 +150,9 @@ export function useTransferSession(onComplete?: (t: CompletedTransfer) => void) 
     if (!peerRef.current) {
       const peer = new PeerConnection();
       peer.setPassphrase(passphraseRef.current); // carry any passphrase set before the peer existed
+      peer.setAutoSaveConfig(autoSaveEnabledRef.current);
       // Dev/e2e only: lets tests drive the protocol over the live channel.
-      if (import.meta.env.DEV || import.meta.env.VITE_TEST_HOOKS === "1") {
+      if (import.meta.env.DEV || import.meta.env.VITE_TEST_HOOKS === "1" || window.owlsend?.__tauriSpike) {
         (window as unknown as { __peer?: PeerConnection }).__peer = peer;
       }
       peer.onConnected = () => setConnected(true);
@@ -166,7 +199,7 @@ export function useTransferSession(onComplete?: (t: CompletedTransfer) => void) 
         upsert(id, { id, name, size, direction: "send", transferred: 0 });
       };
       peer.onSendProgress = ({ id, sent, total }) => {
-        upsert(id, { id, transferred: sent, size: total });
+        if (shouldUpdateProgress(id, sent >= total)) upsert(id, { id, transferred: sent, size: total });
       };
       peer.onSendReceipt = (receipt) => {
         const { id, name, size, ok } = receipt;
@@ -214,14 +247,17 @@ export function useTransferSession(onComplete?: (t: CompletedTransfer) => void) 
           });
         }
       };
-      peer.onReceiveProgress = ({ id, received, total, name }) =>
-        upsert(id, {
-          id,
-          transferred: received,
-          size: total,
-          direction: "receive",
-          ...(name ? { name } : {}),
-        });
+      peer.onReceiveProgress = ({ id, received, total, name }) => {
+        if (shouldUpdateProgress(id, received >= total)) {
+          upsert(id, {
+            id,
+            transferred: received,
+            size: total,
+            direction: "receive",
+            ...(name ? { name } : {}),
+          });
+        }
+      };
       peer.onIncomingFile = (file) => {
         if (file.release) releasesRef.current.add(file.release);
         upsert(file.id, {
@@ -272,13 +308,15 @@ export function useTransferSession(onComplete?: (t: CompletedTransfer) => void) 
         }
       };
       peer.onFolderProgress = (p) => {
-        upsertFolder(p.folderId, {
-          folderId: p.folderId,
-          filesDone: p.filesDone,
-          bytesTransferred: p.bytesTransferred,
-          totalFiles: p.totalFiles,
-          totalBytes: p.totalBytes,
-        });
+        if (shouldUpdateProgress(p.folderId, p.filesDone >= p.totalFiles)) {
+          upsertFolder(p.folderId, {
+            folderId: p.folderId,
+            filesDone: p.filesDone,
+            bytesTransferred: p.bytesTransferred,
+            totalFiles: p.totalFiles,
+            totalBytes: p.totalBytes,
+          });
+        }
       };
       peer.onFolderReceipt = (receipt) => {
         const { folderId, folderName, ok } = receipt;
@@ -348,7 +386,7 @@ export function useTransferSession(onComplete?: (t: CompletedTransfer) => void) 
           legacy: folder.legacy,
           savedPath: folder.savedPath,
         });
-        notifyTransferComplete(`${folder.folderName}/`, `${folder.files.length} files`);
+        notifyTransferComplete(`${folder.folderName}/`, `${folder.totalFiles ?? folder.files.length} files`);
       };
       peer.onReceiveAborted = (info) => {
         const reason = reasonText(info.reason, info.canceled);

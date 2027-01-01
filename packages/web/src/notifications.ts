@@ -41,7 +41,10 @@ export async function setSoundsEnabled(on: boolean): Promise<void> {
 // completed transfer. Silent no-op when disabled or permission was denied.
 export function notifyTransferComplete(fileName: string, size: string): void {
   if (!soundsEnabled()) return;
-  if (typeof Notification !== "undefined" && Notification.permission === "granted") {
+  const native = typeof window !== "undefined" ? window.owlsend : undefined;
+  if (native?.isDesktop && native.notify) {
+    void native.notify("Transfer complete", `${fileName} · ${size}`).catch(() => {});
+  } else if (typeof Notification !== "undefined" && Notification.permission === "granted") {
     try {
       new Notification("Transfer complete", { body: `${fileName} · ${size}` });
     } catch {

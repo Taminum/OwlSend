@@ -148,6 +148,26 @@ export function SendView({
     }
   }
 
+  async function browseFiles() {
+    const native = typeof window !== "undefined" ? window.owlsend : undefined;
+    if (native?.isDesktop && native.pickFiles) {
+      const picked = await native.pickFiles();
+      if (picked?.length) void startWith(picked);
+      return;
+    }
+    inputRef.current?.click();
+  }
+
+  async function browseFolder() {
+    const native = typeof window !== "undefined" ? window.owlsend : undefined;
+    if (native?.isDesktop && native.pickFolder) {
+      const sel = await native.pickFolder();
+      if (sel?.entries?.length) void startFolder({ ...sel, dirs: sel.dirs ?? [] });
+      return;
+    }
+    folderInputRef.current?.click();
+  }
+
   function startText() {
     if (!text.trim() || code) return;
     const file = new File([text], "message.txt", { type: "text/plain" });
@@ -384,7 +404,7 @@ export function SendView({
             <div
               ref={dropzoneRef}
               className={`dropzone ${dragOver ? "drag-over" : ""}`}
-              onClick={() => inputRef.current?.click()}
+              onClick={() => void browseFiles()}
               onDragOver={(e) => {
                 e.preventDefault();
                 setDragOver(true);
@@ -411,7 +431,7 @@ export function SendView({
                 <a
                   onClick={(e) => {
                     e.stopPropagation();
-                    inputRef.current?.click();
+                    void browseFiles();
                   }}
                 >
                   browse files
@@ -420,7 +440,7 @@ export function SendView({
                 <a
                   onClick={(e) => {
                     e.stopPropagation();
-                    folderInputRef.current?.click();
+                    void browseFolder();
                   }}
                 >
                   send a folder

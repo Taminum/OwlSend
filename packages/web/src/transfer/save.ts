@@ -63,10 +63,28 @@ export function canSaveFolder(): boolean {
 }
 
 export function canPickSaveFile(): boolean {
+  const native = getNative();
+  if (isDesktop() && native?.streamSave) return true;
   return typeof window !== "undefined" && "showSaveFilePicker" in (window as unknown as Record<string, unknown>);
 }
 
 export async function saveFileToDisk(blob: Blob, name: string): Promise<"saved" | "downloaded" | "cancelled"> {
+  const native = getNative();
+  if (isDesktop() && native?.streamSave) {
+    const res = await native.streamSave.begin(sanitizeFileName(name, "file"));
+    if (!res) return "cancelled";
+    try {
+      await streamBlobToChunks(blob, async (chunk) => {
+        await native.streamSave!.write(res.handle, chunk);
+      });
+      const done = await native.streamSave.finish(res.handle);
+      if (done?.saved === false) throw new SinkError("write_failed");
+      return "saved";
+    } catch (err) {
+      await native.streamSave.abort(res.handle).catch(() => {});
+      throw err;
+    }
+  }
   const picker = (window as unknown as { showSaveFilePicker?: (opts: unknown) => Promise<FileSystemFileHandle> })
     .showSaveFilePicker;
   if (picker) {
