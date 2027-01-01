@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "Bundled local UI only. No remote origins and no plugin permissions: native dialogs, streaming writes, tray, notifications and external links are implemented as Rust commands with their own validation.",
+  "windows": ["main"],
+  "permissions": []
+}

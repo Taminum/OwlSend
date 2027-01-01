@@ -22,7 +22,10 @@ async function main(): Promise<void> {
     trustProxy: env.TRUSTED_PROXIES.length > 0 ? env.TRUSTED_PROXIES : false,
   });
 
-  await app.register(cors, { origin: env.WEB_ORIGIN, credentials: true });
+  const webOrigins = env.WEB_ORIGIN.split(",")
+    .map((origin) => origin.trim())
+    .filter(Boolean);
+  await app.register(cors, { origin: webOrigins, credentials: true });
   await app.register(cookie);
   // JWT is read from / written to an httpOnly cookie rather than a header, so an
   // injected script can't read the session token.

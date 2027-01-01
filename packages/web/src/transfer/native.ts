@@ -9,6 +9,9 @@ export interface AutoSaveConfig {
 
 export interface StreamBeginResult {
   handle: string;
+  path?: string;
+  name?: string;
+  size?: number;
 }
 
 export interface StreamEndResult {
@@ -16,8 +19,21 @@ export interface StreamEndResult {
   path?: string;
 }
 
+// Tauri/desktop native save dialog + streaming write (manual single-file save).
+export interface NativeStreamSave {
+  begin: (name: string) => Promise<StreamBeginResult | null>;
+  write: (handle: string, bytes: Uint8Array) => Promise<number | void>;
+  finish: (handle: string) => Promise<StreamEndResult & { name?: string; size?: number }>;
+  abort: (handle: string) => Promise<void>;
+}
+
 export interface OwlSendNative {
   isDesktop: boolean;
+  __tauriSpike?: boolean;
+  streamSave?: NativeStreamSave;
+  pickFiles?: () => Promise<File[] | null>;
+  pickFolder?: () => Promise<{ folderName: string; entries: { relativePath: string; file: File }[]; dirs?: string[] } | null>;
+  notify?: (title: string, body: string) => Promise<void>;
   pickSaveDir: () => Promise<string | null>;
   // Legacy whole-bytes writers (kept for an older shell / small files).
   writeFolderFile: (arg: { relativePath: string; bytes: Uint8Array }) => Promise<boolean>;

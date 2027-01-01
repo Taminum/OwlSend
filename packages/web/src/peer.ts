@@ -32,6 +32,16 @@ import type {
 } from "./transfer/types";
 import { getIceServers, primeIceServers } from "./iceConfig";
 
+// Spike/e2e test hook: lets tests wait for the async TURN credential fetch
+// before creating a peer connection (the production flow primes it in the
+// background and tolerates STUN-only until it resolves).
+if (
+  typeof window !== "undefined" &&
+  (import.meta.env.DEV || import.meta.env.VITE_TEST_HOOKS === "1" || window.owlsend?.__tauriSpike)
+) {
+  (window as unknown as { __owlsendPrimeIce?: typeof primeIceServers }).__owlsendPrimeIce = primeIceServers;
+}
+
 const DEFAULT_SIGNALING_URL =
   import.meta.env.VITE_SIGNALING_URL ||
   (import.meta.env.DEV || typeof window === "undefined"
@@ -637,7 +647,14 @@ export class PeerConnection {
     this.channel = null;
     this.pendingSignals = [];
 
-    const pc = new RTCPeerConnection({ iceServers: getIceServers() });
+    // Spike/e2e test hook: force relay-only ICE to exercise TURN locally.
+    const forceRelay =
+      typeof window !== "undefined" &&
+      Boolean((window as unknown as { __owlsendForceRelay?: boolean }).__owlsendForceRelay);
+    const pc = new RTCPeerConnection({
+      iceServers: getIceServers(),
+      iceTransportPolicy: forceRelay ? "relay" : "all",
+    });
     this.pc = pc;
     this.initiator = initiator;
 
