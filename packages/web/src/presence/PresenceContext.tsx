@@ -601,8 +601,8 @@ export function PresenceProvider({ children, onTransferComplete }: Props) {
       });
       completeRef.current?.({
         id: folder.folderId,
-        name: folderHistoryName(folder.folderName, folder.files.length),
-        size: folder.files.reduce((n, f) => n + f.blob.size, 0),
+        name: folderHistoryName(folder.folderName, folder.totalFiles ?? folder.files.length),
+        size: folder.totalBytes ?? folder.files.reduce((n, f) => n + f.blob.size, 0),
         direction: "receive",
         counterpartUserId: counterpartUserId(),
         status: "completed",

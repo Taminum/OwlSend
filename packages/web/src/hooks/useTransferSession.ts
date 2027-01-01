@@ -386,7 +386,7 @@ export function useTransferSession(onComplete?: (t: CompletedTransfer) => void) 
           legacy: folder.legacy,
           savedPath: folder.savedPath,
         });
-        notifyTransferComplete(`${folder.folderName}/`, `${folder.files.length} files`);
+        notifyTransferComplete(`${folder.folderName}/`, `${folder.totalFiles ?? folder.files.length} files`);
       };
       peer.onReceiveAborted = (info) => {
         const reason = reasonText(info.reason, info.canceled);

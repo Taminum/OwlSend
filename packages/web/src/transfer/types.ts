@@ -64,6 +64,8 @@ export interface IncomingFolder {
   folderName: string;
   files: { relativePath: string; blob: Blob; opfs?: { rootName: string; entryKey: string } }[];
   dirs?: string[];
+  totalFiles?: number;
+  totalBytes?: number;
   verified?: boolean;
   legacy?: boolean;
   savedPath?: string;
