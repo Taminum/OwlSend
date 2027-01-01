@@ -5,6 +5,9 @@
 // that streams on download/preview/save.
 import type { ToOpfsWorker, FromOpfsWorker, ZipSourceFile } from "./opfsMessages";
 import { markInProgress, markCompleted, markAborted, removeRecord, touch } from "./transferStore";
+import { NotEnoughSpaceError, checkReportedSpace } from "./storageQuota";
+
+export { NotEnoughSpaceError, checkReportedSpace } from "./storageQuota";
 
 const HEARTBEAT_MS = 5_000;
 
@@ -20,13 +23,6 @@ export function isOpfsSupported(): boolean {
   );
 }
 
-export class NotEnoughSpaceError extends Error {
-  constructor(needed: number, available: number) {
-    super(`not enough local storage space (need ${needed} bytes, ~${available} free)`);
-    this.name = "NotEnoughSpaceError";
-  }
-}
-
 // Reject up front if the incoming transfer can't fit, rather than starting and
 // failing partway through. Returns the estimated free bytes when known.
 export async function checkStorageSpace(declaredBytes: number): Promise<{ free: number | null }> {
@@ -35,9 +31,7 @@ export async function checkStorageSpace(declaredBytes: number): Promise<{ free: 
   try {
     const { quota, usage } = await navigator.storage.estimate();
     if (typeof quota === "number" && typeof usage === "number") {
-      const free = quota - usage;
-      if (free < declaredBytes) throw new NotEnoughSpaceError(declaredBytes, free);
-      return { free };
+      return checkReportedSpace(quota, usage, declaredBytes);
     }
   } catch (err) {
     if (err instanceof NotEnoughSpaceError) throw err;
