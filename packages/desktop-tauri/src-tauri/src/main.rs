@@ -1,14 +1,17 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod autostart;
+mod deep_link;
+mod settings;
+mod shell;
+mod window_state;
+
 use std::{
     collections::{HashMap, HashSet},
     fs::{self, File, OpenOptions},
     io::{Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Mutex,
-    },
+    sync::Mutex,
 };
 
 use futures_util::{SinkExt, StreamExt};
@@ -16,19 +19,12 @@ use serde::{Deserialize, Serialize};
 use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request as WsRequest, Response as WsResponse};
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tauri::{
-    image::Image,
     ipc::{InvokeBody, Request, Response},
-    menu::{Menu, MenuItem},
-    tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
     webview::{NewWindowResponse, PageLoadEvent},
     AppHandle, Manager, State, WebviewUrl, WebviewWindowBuilder, WindowEvent,
 };
 use tauri_plugin_dialog::DialogExt;
-use tauri_plugin_notification::NotificationExt;
 use tauri_plugin_opener::OpenerExt;
-
-static QUITTING: AtomicBool = AtomicBool::new(false);
-static PENDING_HASH: Mutex<Option<String>> = Mutex::new(None);
 
 const MAX_STREAM_CHUNK: usize = 8 * 1024 * 1024;
 const BRIDGE_ACK_BYTES: u64 = 1024 * 1024;
@@ -465,10 +461,6 @@ fn persist_auto_save(inner: &StateInner) {
     if let Ok(json) = serde_json::to_string_pretty(&inner.auto_save) {
         let _ = fs::write(&inner.config_path, json);
     }
-}
-
-fn notify_native(app: &AppHandle, title: &str, body: &str) {
-    let _ = app.notification().builder().title(title).body(body).show();
 }
 
 // --- Loopback WebSocket data bridge -----------------------------------------
@@ -938,12 +930,12 @@ async fn auto_save_stream_end(
     state: State<'_, AppState>,
     handle: u64,
 ) -> Result<AutoSaveResult, String> {
-    let (path, name) = {
+    let (path, name, size) = {
         let mut inner = state.0.lock().map_err(|_| "state unavailable".to_string())?;
         let info = finish_write_handle(&mut inner, handle)?;
-        (info.path, info.name)
+        (info.path, info.name, info.size)
     };
-    notify_native(&app, "Saved", &name);
+    shell::notify_saved_file(&app, &name, size);
     Ok(AutoSaveResult {
         saved: true,
         path: Some(path),
@@ -1196,7 +1188,8 @@ async fn auto_save_folder_stream_end(
         .and_then(|n| n.to_str())
         .unwrap_or("folder")
         .to_string();
-    notify_native(&app, "Saved folder", &format!("{} ({} files)", name, session.files_done.len()));
+    let file_count = session.files_done.len() as u32;
+    shell::notify_saved_folder(&app, &name, file_count);
     Ok(AutoSaveResult {
         saved: true,
         path: Some(canon.to_string_lossy().to_string()),
@@ -1371,14 +1364,12 @@ async fn auto_save_save_file(
         let mut inner = state.0.lock().map_err(|_| "state unavailable".to_string())?;
         inner.saved_paths.insert(canon.clone());
     }
-    notify_native(
-        &app,
-        "Saved",
-        &format!(
-            "{}",
-            canon.file_name().and_then(|n| n.to_str()).unwrap_or("file")
-        ),
-    );
+    let file_name = canon
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("file")
+        .to_string();
+    shell::notify_saved_file(&app, &file_name, arg.bytes.len() as u64);
     Ok(AutoSaveResult {
         saved: true,
         path: Some(canon.to_string_lossy().to_string()),
@@ -1430,11 +1421,7 @@ async fn auto_save_save_folder(
         let mut inner = state.0.lock().map_err(|_| "state unavailable".to_string())?;
         inner.saved_paths.insert(canon_root.clone());
     }
-    notify_native(
-        &app,
-        "Saved folder",
-        &format!("{} ({} files)", folder_name, arg.files.len()),
-    );
+    shell::notify_saved_folder(&app, &folder_name, arg.files.len() as u32);
     Ok(AutoSaveResult {
         saved: true,
         path: Some(canon_root.to_string_lossy().to_string()),
@@ -1454,11 +1441,7 @@ async fn device_name() -> Result<DeviceName, String> {
 
 #[tauri::command]
 async fn notify(app: AppHandle, title: String, body: String) -> Result<(), String> {
-    if title.len() > 120 || body.len() > 300 {
-        return Err("notification text too long".to_string());
-    }
-    notify_native(&app, &title, &body);
-    Ok(())
+    shell::notify_generic(&app, &title, &body)
 }
 
 #[tauri::command]
@@ -1475,90 +1458,20 @@ async fn open_external(app: AppHandle, url: String) -> Result<(), String> {
 
 // --- Window, tray, deep links ----------------------------------------------
 
-fn show_main_window(app: &AppHandle) {
-    if let Some(win) = app.get_webview_window("main") {
-        let _ = win.unminimize();
-        let _ = win.show();
-        let _ = win.set_focus();
-    }
-}
-
-fn handle_deep_link(app: &AppHandle, raw: &str) {
-    let Ok(url) = tauri::Url::parse(raw) else {
-        return;
-    };
-    if url.scheme() != "owlsend" {
-        return;
-    }
-    let action = url.host_str().unwrap_or("");
-    let code: String = url
-        .query_pairs()
-        .find(|(k, _)| k == "code")
-        .map(|(_, v)| v.to_string())
-        .unwrap_or_default()
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric())
-        .take(16)
-        .collect();
-    if code.is_empty() {
-        return;
-    }
-    let hash = match action {
-        "receive" => format!("#receive={code}"),
-        "pair" => format!("#pair={code}"),
-        _ => return,
-    };
-    if let Ok(mut pending) = PENDING_HASH.lock() {
-        *pending = Some(hash.clone());
-    }
-    if let Some(win) = app.get_webview_window("main") {
-        let _ = win.unminimize();
-        let _ = win.show();
-        let _ = win.set_focus();
-        apply_pending_hash(&win);
-    }
-}
-
-fn apply_pending_hash(win: &tauri::WebviewWindow) {
-    let hash = match PENDING_HASH.lock() {
-        Ok(mut pending) => pending.take(),
-        Err(_) => None,
-    };
-    let Some(hash) = hash else { return };
-    let already_there = win
-        .url()
-        .ok()
-        .and_then(|url| url.fragment().map(|f| format!("#{f}")))
-        .map(|frag| frag == hash)
-        .unwrap_or(false);
-    if already_there {
-        return;
-    }
-    let js = format!("window.location.replace(window.location.pathname + {hash:?}); window.location.reload();");
-    let _ = win.eval(js);
-}
-
-fn scan_args_for_deep_link(app: &AppHandle, args: &[String]) {
-    for arg in args {
-        if arg.starts_with("owlsend://") {
-            handle_deep_link(app, arg);
-        }
-    }
-}
-
-fn create_main_window(app: &AppHandle) -> tauri::Result<()> {
+fn create_main_window(app: &AppHandle, start_hidden: bool) -> tauri::Result<()> {
     let app_for_new_window = app.clone();
+    let app_for_events = app.clone();
     let mut builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
         .title("OwlSend")
         .inner_size(1120.0, 780.0)
         .min_inner_size(720.0, 520.0)
+        .visible(false)
         .background_color(tauri::window::Color(18, 18, 20, 255))
         .drag_and_drop(false)
         .initialization_script(include_str!("../adapter.js"))
         .on_page_load(|window, payload| {
-            if payload.event() == PageLoadEvent::Finished {
-                apply_pending_hash(&window);
-            }
+            let started = payload.event() == PageLoadEvent::Started;
+            shell::on_page_load(window.app_handle(), &window, started);
         })
         .on_navigation(|url| {
             matches!(url.scheme(), "tauri")
@@ -1593,52 +1506,27 @@ fn create_main_window(app: &AppHandle) -> tauri::Result<()> {
     builder = builder.additional_browser_args(&browser_args);
 
     let window = builder.build()?;
-    let _ = window.set_focus();
-    let win_for_close = window.clone();
-    window.on_window_event(move |event| {
-        if let WindowEvent::CloseRequested { api, .. } = event {
-            if !QUITTING.load(Ordering::SeqCst) {
-                api.prevent_close();
-                let _ = win_for_close.hide();
-            }
+    shell::restore_window(app, &window, start_hidden);
+    let win_for_events = window.clone();
+    window.on_window_event(move |event| match event {
+        WindowEvent::CloseRequested { api, .. } => {
+            shell::on_close_requested(&app_for_events, &win_for_events, api)
         }
+        WindowEvent::Resized(_) | WindowEvent::Moved(_) => {
+            shell::on_window_geometry_event(&app_for_events, &win_for_events)
+        }
+        _ => {}
     });
     Ok(())
 }
 
-fn build_tray(app: &AppHandle) -> tauri::Result<()> {
-    let open_item = MenuItem::with_id(app, "tray-open", "Open OwlSend", true, None::<&str>)?;
-    let quit_item = MenuItem::with_id(app, "tray-quit", "Quit", true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&open_item, &quit_item])?;
-    let icon = Image::from_bytes(include_bytes!("../icons/tray.png"))?;
-    TrayIconBuilder::with_id("owlsend-tray")
-        .icon(icon)
-        .tooltip("OwlSend")
-        .menu(&menu)
-        .show_menu_on_left_click(false)
-        .on_menu_event(|app, event| match event.id.as_ref() {
-            "tray-open" => show_main_window(app),
-            "tray-quit" => {
-                QUITTING.store(true, Ordering::SeqCst);
-                app.exit(0);
-            }
-            _ => {}
-        })
-        .on_tray_icon_event(|tray, event| {
-            if let TrayIconEvent::Click {
-                button: MouseButton::Left,
-                button_state: MouseButtonState::Up,
-                ..
-            } = event
-            {
-                show_main_window(tray.app_handle());
-            }
-        })
-        .build(app)?;
-    Ok(())
+#[allow(deprecated)]
+fn install_crypto_provider() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
 }
 
 fn run() {
+    install_crypto_provider();
     let allow_multi = std::env::var("OWLSEND_SPIKE_ALLOW_MULTI").as_deref() == Ok("1");
     let mut builder = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
@@ -1647,8 +1535,8 @@ fn run() {
 
     if !allow_multi {
         builder = builder.plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
-            show_main_window(app);
-            scan_args_for_deep_link(app, &args);
+            shell::show_main_window(app);
+            shell::scan_args_for_deep_link(app, &args);
         }));
     }
 
@@ -1664,6 +1552,8 @@ fn run() {
                     .unwrap_or_else(|_| std::env::temp_dir().join("owlsend-tauri-spike"))
             };
             let config_path = config_dir.join("autosave.json");
+            let settings_path = config_dir.join("settings.json");
+            let window_path = config_dir.join("window.json");
             let default_dir = handle
                 .path()
                 .download_dir()
@@ -1690,6 +1580,7 @@ fn run() {
                 uuid::Uuid::new_v4().simple(),
                 uuid::Uuid::new_v4().simple()
             );
+            app.manage(shell::ShellState::new(settings_path, window_path));
             app.manage(AppState(Mutex::new(StateInner {
                 roots: HashMap::new(),
                 last_save_root: None,
@@ -1704,10 +1595,13 @@ fn run() {
                 bridge_token: bridge_token.clone(),
             })));
             start_bridge_server(bridge_listener, bridge_token, handle.clone());
-            create_main_window(&handle)?;
-            build_tray(&handle)?;
             let args: Vec<String> = std::env::args().collect();
-            scan_args_for_deep_link(&handle, &args);
+            let start_hidden = args.iter().any(|arg| arg == "--hidden")
+                && !shell::has_deep_link_arg(&args);
+            shell::register_deep_link_protocol();
+            create_main_window(&handle, start_hidden)?;
+            shell::build_tray(&handle)?;
+            shell::scan_args_for_deep_link(&handle, &args);
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -1740,7 +1634,17 @@ fn run() {
             device_name,
             notify,
             open_external,
-            bridge_info
+            bridge_info,
+            shell::app_config,
+            shell::settings_get,
+            shell::settings_set,
+            shell::server_get,
+            shell::server_test,
+            shell::server_set,
+            shell::autostart_get,
+            shell::autostart_set,
+            shell::notify_transfer,
+            shell::tray_set_status
         ])
         .run(tauri::generate_context!())
         .expect("error while running OwlSend");

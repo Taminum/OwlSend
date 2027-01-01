@@ -6,6 +6,7 @@ import { soundsEnabled, setSoundsEnabled } from "../notifications";
 // that turns it on (never proactively).
 export function NotificationsSettings() {
   const [on, setOn] = useState(soundsEnabled());
+  const isDesktop = typeof window !== "undefined" && Boolean(window.owlsend?.isDesktop);
 
   async function toggle() {
     const next = !on;
@@ -18,10 +19,13 @@ export function NotificationsSettings() {
       <div className="section-label">Sounds &amp; notifications</div>
       <label className="rs-switch-row">
         <span>
-          <div className="file-name">Notify me when a transfer finishes</div>
+          <div className="file-name">
+            {isDesktop ? "Desktop notifications" : "Notify me when a transfer finishes"}
+          </div>
           <div className="file-sub">
-            A desktop notification and a short chime on completed transfers. Asks for notification
-            permission when you turn this on.
+            {isDesktop
+              ? "Native notifications when a transfer starts, finishes or fails, plus a short chime on completion. Off by default."
+              : "A desktop notification and a short chime on completed transfers. Asks for notification permission when you turn this on."}
           </div>
         </span>
         <button

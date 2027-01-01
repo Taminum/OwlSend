@@ -24,7 +24,7 @@ export function ReceiveView({ onComplete }: { onComplete?: (t: CompletedTransfer
   const [joining, setJoining] = useState(false);
   const [joined, setJoined] = useState(false);
   const [preview, setPreview] = useState<Transfer | null>(null);
-  const attempted = useRef(false);
+  const codeInputRef = useRef<HTMLInputElement>(null);
 
   // Keep the screen awake + show progress in the tab title while receiving.
   // (Computed here, before any early return, so the hooks run every render.)
@@ -59,18 +59,28 @@ export function ReceiveView({ onComplete }: { onComplete?: (t: CompletedTransfer
     [joinRoom, joining],
   );
 
-  // Scan-to-receive: a #receive=CODE URL connects automatically.
+  // Deep links (owlsend://receive?code=... or #receive=CODE) arrive as a
+  // window event from the shell/AppShell; connect only if we're not already in
+  // a room so an incoming link can't tear down an active transfer.
   useEffect(() => {
-    if (attempted.current) return;
-    const m = window.location.hash.match(/receive=([A-Za-z0-9]+)/);
-    if (m) {
-      attempted.current = true;
-      const c = m[1].toUpperCase();
-      history.replaceState(null, "", window.location.pathname);
-      setCode(c);
-      void connect(c);
-    }
-  }, [connect]);
+    const onCode = (event: Event) => {
+      const next = String((event as CustomEvent).detail || "").trim().toUpperCase();
+      if (!isValidRoomCode(next) || joined || joining) return;
+      setCode(next);
+      void connect(next);
+    };
+    const onNavigate = (event: Event) => {
+      if ((event as CustomEvent).detail === "receive") {
+        window.setTimeout(() => codeInputRef.current?.focus(), 0);
+      }
+    };
+    window.addEventListener("owlsend-receive-code", onCode);
+    window.addEventListener("owlsend-navigate", onNavigate);
+    return () => {
+      window.removeEventListener("owlsend-receive-code", onCode);
+      window.removeEventListener("owlsend-navigate", onNavigate);
+    };
+  }, [connect, joined, joining]);
 
   if (!joined) {
     const valid = isValidRoomCode(code.trim().toUpperCase());
@@ -81,6 +91,7 @@ export function ReceiveView({ onComplete }: { onComplete?: (t: CompletedTransfer
             <label>Enter the code from the sender</label>
             <div className="code-input-row">
               <input
+                ref={codeInputRef}
                 className="input code-input"
                 placeholder="········"
                 maxLength={8}

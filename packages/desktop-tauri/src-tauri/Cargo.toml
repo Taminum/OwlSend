@@ -26,6 +26,12 @@ tokio = { version = "1", features = ["net", "io-util", "sync", "macros", "rt-mul
 tokio-tungstenite = "0.30"
 futures-util = "0.3"
 uuid = { version = "1", features = ["v4"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "json"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+
+[target.'cfg(windows)'.dependencies]
+winreg = "0.56"
+windows-sys = { version = "0.61", features = ["Win32_UI_WindowsAndMessaging", "Win32_Foundation"] }
 
 [profile.release]
 panic = "abort"

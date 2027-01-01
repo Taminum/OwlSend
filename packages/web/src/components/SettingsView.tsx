@@ -7,6 +7,8 @@ import { NotificationsSettings } from "./NotificationsSettings";
 import { AutoSaveSettings } from "./AutoSaveSettings";
 import { PairedDevices } from "./PairedDevices";
 import { DesktopAppCard } from "./DesktopAppCard";
+import { DesktopSettings } from "./DesktopSettings";
+import { ServerSettings } from "./ServerSettings";
 
 export function SettingsView() {
   const { user, logout } = useAuth();
@@ -14,6 +16,8 @@ export function SettingsView() {
   return (
     <div className="view">
       <DesktopAppCard />
+      <ServerSettings />
+      <DesktopSettings />
       <AccentPicker />
       <DisplaySettings />
       <NotificationsSettings />

@@ -9,6 +9,8 @@
 //    that's accepted (the desktop notification still carries the message) — no
 //    silent-primer hacks.
 
+import { getNative, type TransferNotifyPayload } from "./transfer/native";
+
 const KEY = "rs-notify";
 
 export function soundsEnabled(): boolean {
@@ -37,11 +39,57 @@ export async function setSoundsEnabled(on: boolean): Promise<void> {
   }
 }
 
+function sendNativeTransfer(payload: TransferNotifyPayload): boolean {
+  const native = getNative();
+  if (native?.isDesktop && native.notifyTransfer) {
+    void native.notifyTransfer(payload).catch(() => {});
+    return true;
+  }
+  return false;
+}
+
+export function notifyTransferStart(
+  direction: "send" | "receive",
+  fileName?: string,
+  size?: string,
+): void {
+  if (!soundsEnabled()) return;
+  sendNativeTransfer({
+    kind: "start",
+    direction,
+    name: fileName || undefined,
+    size: size || undefined,
+  });
+}
+
+export function notifyTransferError(
+  direction: "send" | "receive" | undefined,
+  fileName?: string,
+  reason?: string,
+): void {
+  if (!soundsEnabled()) return;
+  sendNativeTransfer({
+    kind: "error",
+    direction,
+    name: fileName || undefined,
+    reason: reason || undefined,
+  });
+}
+
 // Fire a desktop notification (only if granted) + a best-effort chime for a
 // completed transfer. Silent no-op when disabled or permission was denied.
-export function notifyTransferComplete(fileName: string, size: string): void {
+export function notifyTransferComplete(
+  fileName: string,
+  size: string,
+  direction: "send" | "receive" = "receive",
+  count?: number,
+): void {
   if (!soundsEnabled()) return;
-  const native = typeof window !== "undefined" ? window.owlsend : undefined;
+  const native = getNative();
+  if (sendNativeTransfer({ kind: "complete", direction, name: fileName, size, count })) {
+    playChime();
+    return;
+  }
   if (native?.isDesktop && native.notify) {
     void native.notify("Transfer complete", `${fileName} · ${size}`).catch(() => {});
   } else if (typeof Notification !== "undefined" && Notification.permission === "granted") {
