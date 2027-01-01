@@ -66,9 +66,17 @@ export interface NativeStreamSave {
   abort: (handle: string) => Promise<void>;
 }
 
+export interface NativeCredentialStore {
+  get: (server: string) => Promise<string | null>;
+  set: (server: string, token: string) => Promise<void>;
+  delete: (server: string) => Promise<void>;
+}
+
 export interface OwlSendNative {
   isDesktop: boolean;
+  isTauri?: boolean;
   __tauriSpike?: boolean;
+  credentials?: NativeCredentialStore;
   streamSave?: NativeStreamSave;
   pickFiles?: () => Promise<File[] | null>;
   pickFolder?: () => Promise<{ folderName: string; entries: { relativePath: string; file: File }[]; dirs?: string[] } | null>;

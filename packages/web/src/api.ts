@@ -1,7 +1,10 @@
-// Typed client for the accounts API. All requests send the session cookie
-// (credentials: "include"); the API allows this origin with CORS credentials.
+// Typed client for the accounts API. In the browser and Electron the session
+// lives in the httpOnly cookie (credentials: "include"); in the Tauri shell
+// (bundled origin, where the cross-site cookie doesn't work) it uses a Bearer
+// token stored in the OS credential vault through window.owlsend.credentials.
 
 import { getRuntimeServerUrl } from "./runtimeConfig";
+import { buildApiHeaders, getNativeCredentialStore, NativeTokenStore } from "./auth/nativeAuth";
 
 // In production the API is same-origin behind the reverse proxy (Caddy proxies
 // /api), so derive it from the current origin. That keeps the built web image
@@ -22,6 +25,17 @@ export const API_URL =
   (import.meta.env.DEV || typeof window === "undefined"
     ? "http://localhost:8081"
     : `${window.location.origin}/api`);
+
+const nativeCredentialStore = getNativeCredentialStore(
+  typeof window !== "undefined" ? window : undefined,
+);
+// Keyed by the API server base URL, so switching servers never reuses a token.
+const nativeTokens = nativeCredentialStore ? new NativeTokenStore(nativeCredentialStore, API_URL) : null;
+
+let unauthorizedHandler: (() => void) | null = null;
+export function setUnauthorizedHandler(handler: (() => void) | null): void {
+  unauthorizedHandler = handler;
+}
 
 export interface ApiUser {
   id: string;
@@ -70,19 +84,29 @@ export class ApiError extends Error {
 }
 
 async function req<T>(path: string, options: RequestInit = {}): Promise<T> {
+  const native = nativeTokens !== null;
+  const token = nativeTokens ? await nativeTokens.get() : null;
   const res = await fetch(API_URL + path, {
     ...options,
-    credentials: "include",
+    credentials: native ? "omit" : "include",
     // Never serve an API response from the HTTP cache: these are per-user and
     // some are short-lived (the signaling token lasts 2 minutes). Firefox
     // heuristically cached the GET and replayed a stale token, which signaling
     // rejected as "Invalid token".
     cache: "no-store",
-    headers: {
-      ...(options.body ? { "Content-Type": "application/json" } : {}),
-      ...options.headers,
-    },
+    headers: buildApiHeaders({
+      native,
+      token,
+      hasBody: Boolean(options.body),
+      headers: options.headers,
+    }),
   });
+  // A rejected session (expired, logged out, device revoked) must not leave a
+  // dead token in the OS vault; the next request starts signed out.
+  if (nativeTokens && res.status === 401) {
+    await nativeTokens.clear();
+    if (token) unauthorizedHandler?.();
+  }
   const text = await res.text();
   const data = text ? JSON.parse(text) : null;
   if (!res.ok) {
@@ -91,13 +115,37 @@ async function req<T>(path: string, options: RequestInit = {}): Promise<T> {
   return data as T;
 }
 
+type AuthResponse = { user: ApiUser; token?: string };
+
+async function persistNativeToken(res: { token?: string }): Promise<void> {
+  if (!nativeTokens) return;
+  if (!res.token) throw new ApiError(500, "missing_token");
+  await nativeTokens.set(res.token);
+}
+
 export const api = {
   // auth
-  signup: (b: { displayName: string; email: string; password: string }) =>
-    req<{ user: ApiUser }>("/auth/signup", { method: "POST", body: JSON.stringify(b) }),
-  login: (b: { email: string; password: string }) =>
-    req<{ user: ApiUser }>("/auth/login", { method: "POST", body: JSON.stringify(b) }),
-  logout: () => req<{ ok: true }>("/auth/logout", { method: "POST" }),
+  signup: async (b: { displayName: string; email: string; password: string }) => {
+    const res = await req<AuthResponse>("/auth/signup", { method: "POST", body: JSON.stringify(b) });
+    await persistNativeToken(res);
+    return { user: res.user };
+  },
+  login: async (b: { email: string; password: string }) => {
+    const res = await req<AuthResponse>("/auth/login", { method: "POST", body: JSON.stringify(b) });
+    await persistNativeToken(res);
+    return { user: res.user };
+  },
+  logout: async () => {
+    if (!nativeTokens) return req<{ ok: true }>("/auth/logout", { method: "POST" });
+    try {
+      return await req<{ ok: true }>("/auth/logout", { method: "POST" });
+    } catch {
+      // Local sign-out must still work when the API is unreachable.
+      return { ok: true } as const;
+    } finally {
+      await nativeTokens.clear();
+    }
+  },
   me: () => req<{ user: ApiUser }>("/auth/me"),
   wsToken: () => req<{ token: string }>("/auth/ws-token"),
   changePassword: (b: { currentPassword: string; newPassword: string }) =>
@@ -129,11 +177,19 @@ export const api = {
       method: "POST",
       body: JSON.stringify(b),
     }),
-  pairingStatus: (code: string, claimSecret: string) =>
-    req<{ status: "pending" | "approved" | "expired"; user?: ApiUser }>(
-      `/pairing/${code}/status`,
-      { headers: { "x-pairing-secret": claimSecret } },
-    ),
+  pairingStatus: async (code: string, claimSecret: string) => {
+    const res = await req<{
+      status: "pending" | "approved" | "expired";
+      user?: ApiUser;
+      token?: string;
+    }>(`/pairing/${code}/status`, { headers: { "x-pairing-secret": claimSecret } });
+    // The claim response carries the session token in the body; native clients
+    // keep it in the OS vault (the web build keeps using the httpOnly cookie).
+    if (nativeTokens && res.status === "approved") {
+      await persistNativeToken(res);
+    }
+    return res;
+  },
 
   // device pairing — approving side (already signed in)
   pairingInfo: (code: string) =>

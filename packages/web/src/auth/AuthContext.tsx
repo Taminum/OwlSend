@@ -1,5 +1,5 @@
 import { createContext, useCallback, useContext, useEffect, useState, type ReactNode } from "react";
-import { api, ApiError, type ApiUser } from "../api";
+import { api, ApiError, setUnauthorizedHandler, type ApiUser } from "../api";
 import { applyAccent, isAccentKey, type AccentKey } from "../theme";
 
 interface AuthState {
@@ -48,10 +48,18 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     }
   }, []);
 
-  // Restore session on load (the cookie may still be valid).
+  // Restore session on load (the cookie may still be valid; in the Tauri shell
+  // api.me() reads the token from the OS credential vault instead).
   useEffect(() => {
     void refresh();
   }, [refresh]);
+
+  // Native auth only: a 401 on any request cleared the stored token; drop the
+  // signed-in UI immediately instead of waiting for the next manual refresh.
+  useEffect(() => {
+    setUnauthorizedHandler(() => setUser(null));
+    return () => setUnauthorizedHandler(null);
+  }, []);
 
   // When a signed-in user's accent preference loads, apply it (cross-device).
   useEffect(() => {

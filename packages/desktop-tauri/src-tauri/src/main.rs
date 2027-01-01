@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod autostart;
+mod credentials;
 mod deep_link;
 mod settings;
 mod shell;
@@ -14,6 +15,7 @@ use std::{
     sync::Mutex,
 };
 
+use credentials::{credentials_delete, credentials_get, credentials_set};
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request as WsRequest, Response as WsResponse};
@@ -1635,6 +1637,9 @@ fn run() {
             notify,
             open_external,
             bridge_info,
+            credentials_get,
+            credentials_set,
+            credentials_delete,
             shell::app_config,
             shell::settings_get,
             shell::settings_set,
