@@ -143,8 +143,10 @@ jobs:
             node packages/api/dist/server.js > /tmp/api-turn.log 2>&1 &
           # 18084: clean rate-limit state for security.mjs
           PORT=18084 node packages/api/dist/server.js > /tmp/api-security.log 2>&1 &
+          # 18085: clean state for auth-bearer.mjs
+          PORT=18085 node packages/api/dist/server.js > /tmp/api-bearer.log 2>&1 &
 
-          for port in 18082 18083 18084; do
+          for port in 18082 18083 18084 18085; do
             for i in $(seq 1 30); do
               if curl -fsS "http://127.0.0.1:${port}/health" >/dev/null 2>&1; then break; fi
               sleep 1
@@ -163,6 +165,8 @@ jobs:
           TURN_API=http://127.0.0.1:18083 TURN_SECRET=testsecret node packages/api/e2e/turn.mjs
           echo "=== security.mjs ==="
           SEC_API=http://127.0.0.1:18084 node packages/api/e2e/security.mjs
+          echo "=== auth-bearer.mjs ==="
+          BEARER_API=http://127.0.0.1:18085 node packages/api/e2e/auth-bearer.mjs
 
   web-e2e:
     name: Web E2E (Playwright + WebRTC)

@@ -10,7 +10,12 @@ import {
   requireAuth,
   serializeUser,
 } from "../auth/session";
+import { isNativeClientRequest } from "../auth/native";
 import { rateLimited, resetRateLimit } from "../rateLimit";
+
+// Fallback retention for a revoked token whose JWT carried no exp claim.
+const REVOKED_TOKEN_FALLBACK_MS = 7 * 24 * 60 * 60 * 1000;
+const REVOKED_CLEANUP_INTERVAL_MS = 10 * 60_000;
 
 const signupSchema = z.object({
   displayName: z.string().trim().min(1).max(80),
@@ -55,8 +60,13 @@ export async function registerAuthRoutes(app: FastifyInstance): Promise<void> {
       const user = await prisma.user.create({
         data: { displayName: body.displayName, email: body.email, passwordHash },
       });
-      await issueSession(reply, user.id);
-      return reply.code(201).send({ user: serializeUser(user) });
+      const token = await issueSession(reply, user.id);
+      const payload = { user: serializeUser(user) };
+      // Native clients (Tauri/mobile) can't use the httpOnly cookie; only they
+      // opt in to the token in the body via x-owlsend-client: native.
+      return reply
+        .code(201)
+        .send(isNativeClientRequest(request) ? { ...payload, token } : payload);
     } catch (err) {
       if (isUniqueViolation(err)) {
         return reply.code(409).send({ error: "email_taken" });
@@ -91,8 +101,9 @@ export async function registerAuthRoutes(app: FastifyInstance): Promise<void> {
       return reply.code(401).send({ error: "invalid_credentials" });
     }
     resetRateLimit(emailKey);
-    await issueSession(reply, user.id);
-    return reply.send({ user: serializeUser(user) });
+    const token = await issueSession(reply, user.id);
+    const payload = { user: serializeUser(user) };
+    return reply.send(isNativeClientRequest(request) ? { ...payload, token } : payload);
   });
 
   // --- Current user ---
@@ -106,7 +117,30 @@ export async function registerAuthRoutes(app: FastifyInstance): Promise<void> {
   });
 
   // --- Logout ---
-  app.post("/auth/logout", async (_request, reply) => {
+  // Works with either the cookie or Authorization: Bearer. A valid session
+  // token is added to the revocation list so it stops working immediately
+  // (the client also discards its stored token). Idempotent: logging out
+  // without a live session still clears the cookie and answers ok.
+  app.post("/auth/logout", async (request, reply) => {
+    let jti: string | undefined;
+    let exp: number | undefined;
+    try {
+      await request.jwtVerify();
+      jti = request.user.jti;
+      exp = request.user.exp;
+    } catch {
+      /* no session, expired or already revoked — logout stays idempotent */
+    }
+    if (jti) {
+      const expiresAt = exp
+        ? new Date(exp * 1000)
+        : new Date(Date.now() + REVOKED_TOKEN_FALLBACK_MS);
+      await prisma.revokedToken.upsert({
+        where: { jti },
+        update: {},
+        create: { jti, expiresAt },
+      });
+    }
     clearSession(reply);
     return reply.send({ ok: true });
   });
@@ -194,5 +228,16 @@ export async function registerAuthRoutes(app: FastifyInstance): Promise<void> {
       if (isUniqueViolation(err)) return reply.code(409).send({ error: "email_taken" });
       throw err;
     }
+  });
+
+  // Prune logout revocations once the token would have expired anyway.
+  const cleanupTimer = setInterval(() => {
+    void prisma.revokedToken
+      .deleteMany({ where: { expiresAt: { lt: new Date() } } })
+      .catch((err) => app.log.warn({ err }, "revoked token cleanup failed"));
+  }, REVOKED_CLEANUP_INTERVAL_MS);
+  cleanupTimer.unref?.();
+  app.addHook("onClose", async () => {
+    clearInterval(cleanupTimer);
   });
 }

@@ -9,7 +9,7 @@
     "start": "node dist/server.js",
     "typecheck": "tsc --noEmit",
     "prisma:generate": "prisma generate",
-    "test": "node --import tsx --test test/env.test.ts test/rateLimit.test.ts test/pairingLogic.test.ts",
+    "test": "node --import tsx --test test/env.test.ts test/rateLimit.test.ts test/pairingLogic.test.ts test/cors.test.ts test/nativeClient.test.ts",
     "prisma:migrate": "prisma migrate dev",
     "db:push": "prisma db push"
   },

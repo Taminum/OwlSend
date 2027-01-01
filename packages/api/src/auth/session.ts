@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import type { FastifyReply, FastifyRequest } from "fastify";
 import type { User } from "@prisma/client";
 import { env } from "../env";
@@ -12,8 +13,8 @@ const LAST_SEEN_THROTTLE_MS = 5 * 60 * 1000;
 // device id (`did`) so the device can be revoked mid-session.
 declare module "@fastify/jwt" {
   interface FastifyJWT {
-    payload: { sub: string; did?: string };
-    user: { sub: string; did?: string };
+    payload: { sub: string; did?: string; jti?: string };
+    user: { sub: string; did?: string; jti?: string; exp?: number };
   }
 }
 
@@ -26,7 +27,12 @@ export async function issueSession(
   userId: string,
   deviceId?: string,
 ): Promise<string> {
-  const token = await reply.jwtSign(deviceId ? { sub: userId, did: deviceId } : { sub: userId });
+  const payload = deviceId
+    ? { sub: userId, did: deviceId, jti: crypto.randomUUID() }
+    : { sub: userId, jti: crypto.randomUUID() };
+  // Native clients keep this token beyond the browser cookie's lifetime rules,
+  // so the JWT itself must expire (same 7-day window as the cookie).
+  const token = await reply.jwtSign(payload, { expiresIn: SESSION_MAX_AGE_SECONDS });
   reply.setCookie(AUTH_COOKIE, token, {
     httpOnly: true, // unreadable by injected scripts
     sameSite: "lax",
@@ -48,6 +54,19 @@ export async function requireAuth(request: FastifyRequest, reply: FastifyReply):
     await request.jwtVerify();
   } catch {
     return reply.code(401).send({ error: "unauthorized" });
+  }
+  // A session token revoked by logout is rejected on every route until its
+  // natural expiry (rows are pruned by the cleanup in the auth routes).
+  const jti = request.user.jti;
+  if (jti) {
+    const revoked = await prisma.revokedToken.findUnique({
+      where: { jti },
+      select: { id: true },
+    });
+    if (revoked) {
+      clearSession(reply);
+      return reply.code(401).send({ error: "session_revoked" });
+    }
   }
   // Paired-device session: reject on every request if the device was revoked,
   // so "Remove device" takes effect immediately (not at next login). Refresh
