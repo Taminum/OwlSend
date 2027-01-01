@@ -72,17 +72,18 @@ can point the Rust build at another drive.
 
 ### Versioning
 
-The Tauri package version is kept in three places and checked by
+The Tauri package version is kept in sync in these files and checked by
 `scripts/check-version.mjs` (also run by CI, including the tag check):
 
 - `packages/desktop-tauri/package.json`
 - `packages/desktop-tauri/src-tauri/tauri.conf.json`
 - `packages/desktop-tauri/src-tauri/Cargo.toml`
+- `packages/desktop-tauri/src-tauri/Cargo.lock` (`owlsend-desktop-tauri` entry)
 
-It currently follows the desktop line **0.3.0** (`packages/desktop` and the
-existing `v0.3.0` release). Bump all three together before pushing a release
-tag; the tag must be `v<version>` (the `v0.3.0` tag is already used by the
-Electron release).
+It is currently **0.4.0**, the Tauri desktop release line. Bump all of them
+together before pushing a release tag; the tag must be `v<version>`. The
+Electron package (`packages/desktop`) keeps its own `0.3.0` line while both
+clients ship in parallel and is not checked by this script.
 
 ## Install, update, uninstall
 
@@ -145,8 +146,8 @@ update channel are separate follow-up decisions (roadmap §19).
   `desktop-release.yml`, `ci.yml`, `images.yml` and `android.yml` workflows are
   unchanged.
 
-Release checklist: bump the version in the three files above, update the
-release notes template if needed, merge to `master`, then
+Release checklist: bump the version in the files above (including
+`Cargo.lock`), update the release notes template if needed, merge to `master`, then
 `git tag vX.Y.Z && git push origin vX.Y.Z`. The workflow rejects a tag that
 does not match the configured version.
 

@@ -1,6 +1,6 @@
 [package]
 name = "owlsend-desktop-tauri"
-version = "0.3.0"
+version = "0.4.0"
 description = "OwlSend desktop client (Tauri 2, Windows / WebView2)"
 authors = ["OwlSend"]
 edition = "2021"
