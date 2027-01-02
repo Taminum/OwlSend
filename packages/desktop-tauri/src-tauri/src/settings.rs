@@ -7,6 +7,8 @@ use std::{
 use serde::{Deserialize, Serialize};
 use tauri::Url;
 
+use crate::autosave::{self, AutoSaveConfig};
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum CloseBehavior {
@@ -21,6 +23,7 @@ pub struct DesktopSettings {
     pub server_url: Option<String>,
     pub close_behavior: CloseBehavior,
     pub privacy_mode: bool,
+    pub auto_save: AutoSaveConfig,
 }
 
 impl Default for DesktopSettings {
@@ -29,8 +32,16 @@ impl Default for DesktopSettings {
             server_url: None,
             close_behavior: CloseBehavior::Tray,
             privacy_mode: false,
+            auto_save: AutoSaveConfig::default(),
         }
     }
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(default)]
+struct LegacyAutoSaveFile {
+    enabled: bool,
+    dir: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -107,10 +118,30 @@ pub fn normalize_server_url(input: &str) -> Option<String> {
 }
 
 pub fn load_settings(path: &Path) -> DesktopSettings {
-    let mut settings = fs::read_to_string(path)
-        .ok()
-        .and_then(|raw| serde_json::from_str::<DesktopSettings>(&raw).ok())
+    let raw = fs::read_to_string(path).ok();
+    let has_auto_save = raw
+        .as_deref()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok())
+        .and_then(|value| value.get("autoSave").cloned())
+        .is_some();
+    let mut settings = raw
+        .as_deref()
+        .and_then(|text| serde_json::from_str::<DesktopSettings>(text).ok())
         .unwrap_or_default();
+    if !has_auto_save {
+        // Migrate the old standalone autosave.json ({enabled, dir}) into
+        // settings.json once, preserving the chosen folder.
+        let legacy_path = path.parent().map(|parent| parent.join("autosave.json"));
+        if let Some(legacy_path) = legacy_path {
+            if let Ok(legacy_raw) = fs::read_to_string(&legacy_path) {
+                if let Ok(legacy) = serde_json::from_str::<LegacyAutoSaveFile>(&legacy_raw) {
+                    settings.auto_save = autosave::from_legacy(legacy.enabled, legacy.dir);
+                    save_settings(path, &settings);
+                }
+            }
+        }
+    }
+    settings.auto_save.normalize();
     if let Some(url) = settings.server_url.as_deref() {
         settings.server_url = normalize_server_url(url);
     }
@@ -207,22 +238,76 @@ mod tests {
     fn settings_roundtrip_and_normalize_loaded_url() {
         let dir = std::env::temp_dir().join(format!("owlsend-settings-test-{}", std::process::id()));
         let path = dir.join("settings.json");
-        let settings = DesktopSettings {
+        let mut settings = DesktopSettings {
             server_url: Some("https://send.example.com".to_string()),
             close_behavior: CloseBehavior::Quit,
             privacy_mode: true,
+            auto_save: AutoSaveConfig {
+                mode: autosave::AutoSaveMode::TrustedContacts,
+                dir: "D:\\Recv".to_string(),
+                conflict_policy: autosave::ConflictPolicy::Skip,
+                max_file_mb: 5,
+                max_folder_mb: 6,
+                min_free_mb: 7,
+                trusted_contacts: vec!["u1".to_string()],
+                ..AutoSaveConfig::default()
+            },
         };
+        settings.auto_save.normalize();
         save_settings(&path, &settings);
         let loaded = load_settings(&path);
         assert_eq!(loaded.server_url.as_deref(), Some("https://send.example.com"));
         assert_eq!(loaded.close_behavior, CloseBehavior::Quit);
         assert!(loaded.privacy_mode);
+        assert_eq!(loaded.auto_save.mode, autosave::AutoSaveMode::TrustedContacts);
+        assert!(loaded.auto_save.enabled);
+        assert_eq!(loaded.auto_save.dir, "D:\\Recv");
+        assert_eq!(loaded.auto_save.conflict_policy, autosave::ConflictPolicy::Skip);
+        assert_eq!(loaded.auto_save.max_file_mb, 5);
+        assert_eq!(loaded.auto_save.max_folder_mb, 6);
+        assert_eq!(loaded.auto_save.min_free_mb, 7);
+        assert_eq!(loaded.auto_save.trusted_contacts, vec!["u1".to_string()]);
 
         fs::write(&path, r#"{"serverUrl":"http://127.0.0.1:9/x","closeBehavior":"tray"}"#).unwrap();
         let loaded = load_settings(&path);
         assert_eq!(loaded.server_url.as_deref(), Some("http://127.0.0.1:9"));
         assert_eq!(loaded.close_behavior, CloseBehavior::Tray);
         assert!(!loaded.privacy_mode);
+        assert_eq!(loaded.auto_save.mode, autosave::AutoSaveMode::Ask);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn migrates_legacy_autosave_json_into_settings() {
+        let dir = std::env::temp_dir().join(format!(
+            "owlsend-settings-migrate-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        fs::write(
+            dir.join("autosave.json"),
+            r#"{"enabled":true,"dir":"D:\\OldRecv"}"#,
+        )
+        .unwrap();
+        let loaded = load_settings(&path);
+        assert_eq!(loaded.auto_save.mode, autosave::AutoSaveMode::TrustedContacts);
+        assert!(loaded.auto_save.enabled);
+        assert_eq!(loaded.auto_save.dir, "D:\\OldRecv");
+        assert!(loaded.auto_save.trusted_contacts.is_empty());
+        // Migration is persisted into settings.json.
+        let persisted = fs::read_to_string(&path).unwrap();
+        assert!(persisted.contains("\"autoSave\""));
+        assert!(persisted.contains("D:\\\\OldRecv"));
+        // A second load uses settings.json and ignores the legacy file.
+        fs::write(dir.join("autosave.json"), r#"{"enabled":false,"dir":"E:\\Other"}"#).unwrap();
+        let again = load_settings(&path);
+        assert_eq!(again.auto_save.mode, autosave::AutoSaveMode::TrustedContacts);
+        assert_eq!(again.auto_save.dir, "D:\\OldRecv");
         let _ = fs::remove_dir_all(&dir);
     }
 }

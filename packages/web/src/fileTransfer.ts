@@ -14,7 +14,14 @@ export type {
   SendReceipt,
   SendStart,
 } from "./transfer/types";
-export type { AutoSaveConfig, OwlSendNative } from "./transfer/native";
+export type {
+  AutoSaveConfig,
+  AutoSaveMode,
+  AutoSaveNote,
+  AutoSavePatch,
+  ConflictPolicy,
+  OwlSendNative,
+} from "./transfer/native";
 export { safeRelativeParts, sanitizeFileName } from "@owlsend/shared";
 export {
   canSaveFolder,

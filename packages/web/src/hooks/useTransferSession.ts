@@ -10,7 +10,6 @@ import { reportTransferStatus } from "../desktopStatus";
 import { formatBytes } from "../format";
 import type { FolderEntry } from "../fileTransfer";
 import { TransferError } from "../transfer/errors";
-import { getNative, type AutoSaveConfig } from "../transfer/native";
 import {
   transferReasonText as reasonText,
   type Transfer,
@@ -30,26 +29,8 @@ export function useTransferSession(onComplete?: (t: CompletedTransfer) => void) 
   const statusSourceRef = useRef(`code-${Math.random().toString(36).slice(2)}`);
   // Release callbacks for received artifacts (OPFS staging / native temp dirs).
   const releasesRef = useRef<Set<() => Promise<void>>>(new Set());
-  const autoSaveEnabledRef = useRef(false);
   const completeRef = useRef(onComplete);
   completeRef.current = onComplete;
-
-  useEffect(() => {
-    const native = getNative();
-    if (!native?.isDesktop) return;
-    const apply = (cfg: AutoSaveConfig | null | undefined) => {
-      if (!cfg) return;
-      autoSaveEnabledRef.current = Boolean(cfg.enabled);
-      peerRef.current?.setAutoSaveConfig(autoSaveEnabledRef.current);
-    };
-    const refresh = () => {
-      if (!native.autoSaveGet) return;
-      void native.autoSaveGet().then(apply).catch(() => {});
-    };
-    refresh();
-    window.addEventListener("owlsend-autosave", refresh);
-    return () => window.removeEventListener("owlsend-autosave", refresh);
-  }, []);
 
   const [connected, setConnected] = useState(false);
   const [connectionType, setConnectionType] = useState<ConnectionType>("unknown");
@@ -199,7 +180,9 @@ export function useTransferSession(onComplete?: (t: CompletedTransfer) => void) 
     if (!peerRef.current) {
       const peer = new PeerConnection();
       peer.setPassphrase(passphraseRef.current); // carry any passphrase set before the peer existed
-      peer.setAutoSaveConfig(autoSaveEnabledRef.current);
+      // Anonymous one-time-code rooms are never trusted for auto-save: every
+      // received file/folder stays in staging until the user saves it.
+      peer.setAutoSaveConfig(false);
       // Dev/e2e only: lets tests drive the protocol over the live channel.
       if (import.meta.env.DEV || import.meta.env.VITE_TEST_HOOKS === "1" || window.owlsend?.__tauriSpike) {
         (window as unknown as { __peer?: PeerConnection }).__peer = peer;
@@ -332,6 +315,9 @@ export function useTransferSession(onComplete?: (t: CompletedTransfer) => void) 
           verified: file.verified,
           legacy: file.legacy,
           savedPath: file.savedPath,
+          savedName: file.savedName,
+          senderName: file.senderName,
+          autoSaveNote: file.autoSaveNote,
           release: file.release,
           failed: false,
           canceled: false,
@@ -339,13 +325,14 @@ export function useTransferSession(onComplete?: (t: CompletedTransfer) => void) 
         });
         completeRef.current?.({
           id: file.id,
-          name: file.name,
+          name: file.savedName || file.name,
+          savedName: file.savedName,
           size: file.size,
           direction: "receive",
           counterpartUserId: null,
           status: "completed",
         });
-        notifyTransferComplete(file.name, formatBytes(file.size), "receive");
+        notifyTransferComplete(file.savedName || file.name, formatBytes(file.size), "receive");
       };
       peer.onFolderStart = (start, direction) => {
         upsertFolder(start.folderId, {
@@ -458,10 +445,13 @@ export function useTransferSession(onComplete?: (t: CompletedTransfer) => void) 
           verified: folder.verified,
           legacy: folder.legacy,
           savedPath: folder.savedPath,
+          savedName: folder.savedName,
+          senderName: folder.senderName,
+          autoSaveNote: folder.autoSaveNote,
         });
         const folderCount = folder.totalFiles ?? folder.files.length;
         notifyTransferComplete(
-          `${folder.folderName}/`,
+          `${folder.savedName || folder.folderName}/`,
           `${folderCount} files`,
           "receive",
           folderCount,

@@ -122,7 +122,9 @@ export async function saveFolderToDisk(folder: IncomingFolder): Promise<boolean>
         const parts = safeRelativeParts(f.relativePath);
         if (!parts) continue;
         const relativePath = parts.join("/");
-        const handle = (await native.writeFolderFileStreamBegin!({ relativePath, size: f.blob.size })).handle;
+        const begin = await native.writeFolderFileStreamBegin!({ relativePath, size: f.blob.size });
+        if (begin?.declined) continue;
+        const handle = begin.handle;
         try {
           await streamBlobToChunks(f.blob, async (chunk) => {
             await native.writeFolderFileStreamChunk!({ handle, chunk: chunk.slice().buffer });

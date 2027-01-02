@@ -27,9 +27,18 @@ export type CallFailureReason =
   // The target device isn't one of the caller's own online paired devices.
   | "not-your-device";
 
+// Who the signaling server paired this socket with. Only present for
+// authenticated calls (mutual contacts or the caller's own paired devices);
+// anonymous code rooms never carry a peer identity. The receiver uses this
+// server-attested identity for local policies (e.g. auto-save allowlists) —
+// it is never taken from the peer itself.
+export type CallPeer =
+  | { kind: "contact"; userId: string }
+  | { kind: "device"; userId: string; deviceId?: string };
+
 export type ServerToClientMessage =
   | { type: "created"; code: string }
-  | { type: "ready"; initiator: boolean }
+  | { type: "ready"; initiator: boolean; peer?: CallPeer }
   | { type: "signal"; payload: unknown }
   | { type: "peer-left" }
   | { type: "error"; message: string }

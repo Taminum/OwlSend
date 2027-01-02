@@ -2,6 +2,7 @@ import type {
   ClientToServerMessage,
   ServerToClientMessage,
   CallFailureReason,
+  CallPeer,
   DataChannelMessage,
   HelloMessage,
 } from "@owlsend/shared";
@@ -16,6 +17,7 @@ import { TransferReceiver } from "./transfer/transferReceiver";
 import { TransferSender } from "./transfer/transferSender";
 import { humanReason, TransferError } from "./transfer/errors";
 import { nativeStreamingAvailable } from "./transfer/native";
+import type { AutoSaveDecision } from "./transfer/autoSavePolicy";
 import type {
   FolderEntry,
   FolderProgress,
@@ -105,6 +107,22 @@ function parseSignaling(data: unknown): ServerToClientMessage | null {
   }
 }
 
+// Strictly validate the server-attested peer identity on `ready`. Anything
+// malformed or absent is treated as unknown (anonymous), which fails closed for
+// auto-save policies.
+function parseCallPeer(raw: unknown): CallPeer | null {
+  if (!raw || typeof raw !== "object") return null;
+  const r = raw as Record<string, unknown>;
+  const userId = typeof r.userId === "string" ? r.userId.trim() : "";
+  if (!userId || userId.length > 128) return null;
+  if (r.kind === "contact") return { kind: "contact", userId };
+  if (r.kind === "device") {
+    const deviceId = typeof r.deviceId === "string" && r.deviceId.trim() ? r.deviceId.trim().slice(0, 128) : undefined;
+    return deviceId ? { kind: "device", userId, deviceId } : { kind: "device", userId };
+  }
+  return null;
+}
+
 export class PeerConnection {
   private ws: WebSocket | null = null;
   private pc: RTCPeerConnection | null = null;
@@ -116,6 +134,7 @@ export class PeerConnection {
   private reconnecting = false;
   private graceTimer: ReturnType<typeof setTimeout> | null = null;
   private passphrase: string | null = null;
+  private peerIdentity: CallPeer | null = null;
   private lastTarget: { kind: "device" | "contact"; id: string } | null = null;
   private fullReconnecting = false;
   private fullAttempts = 0;
@@ -141,13 +160,31 @@ export class PeerConnection {
     this.sender.setPassphrase(this.passphrase);
   }
 
-  // Desktop contact flow: decide whether the receiver may stream straight into
-  // the native auto-save folder.
-  setAutoSaveConfig(enabled: boolean): void {
+  // Server-attested identity of the peer for the current call (mutual contact
+  // or one of my own paired devices). Null for anonymous code rooms and for
+  // older signaling servers that do not send peer info.
+  getPeerIdentity(): CallPeer | null {
+    return this.peerIdentity;
+  }
+
+  // Desktop contact flow: decide per transfer whether the receiver may stream
+  // straight into the native auto-save folder.
+  setAutoSavePolicy(
+    policy: ((kind: "file" | "folder", sizeBytes: number) => AutoSaveDecision) | null,
+  ): void {
     this.receiver.setSinkEnvironment({
-      nativeAutoSave: Boolean(enabled),
+      nativeAutoSave: Boolean(policy),
       nativeStreaming: nativeStreamingAvailable(),
+      autoSavePolicy: policy ?? undefined,
     });
+  }
+
+  setAutoSaveConfig(enabled: boolean): void {
+    this.setAutoSavePolicy(
+      enabled
+        ? () => ({ autoSave: true, conflictPolicy: "rename", conflictAction: "save" })
+        : null,
+    );
   }
 
   onConnected: () => void = () => {};
@@ -167,6 +204,7 @@ export class PeerConnection {
   onSignalingClosed: () => void = () => {};
   onConnectionType: (type: ConnectionType) => void = () => {};
   onCallFailed: (reason: CallFailureReason) => void = () => {};
+  onPeerIdentity: (peer: CallPeer | null) => void = () => {};
   onPresenceSnapshot: (online: string[]) => void = () => {};
   onPresenceUpdate: (userId: string, online: boolean) => void = () => {};
   onMyDevicesSnapshot: (online: string[]) => void = () => {};
@@ -597,9 +635,13 @@ export class PeerConnection {
     const message = parseSignaling(event.data);
     if (!message) return;
     switch (message.type) {
-      case "ready":
+      case "ready": {
+        const peer = parseCallPeer(message.peer);
+        this.peerIdentity = peer;
+        this.onPeerIdentity(peer);
         this.setupPeerConnection(message.initiator);
         break;
+      }
       case "signal":
         this.handleSignal(message.payload as SignalPayload);
         break;

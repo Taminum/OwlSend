@@ -1666,6 +1666,69 @@ a.btn-primary.btn-sm {
   padding: 9px 12px;
 }
 
+/* Auto-save mode picker, limits and trusted contacts (Settings) */
+.autosave-modes {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-bottom: 4px;
+}
+.autosave-option {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--rs-radius-md);
+  cursor: pointer;
+}
+.autosave-option:has(input:checked) {
+  border-color: var(--rs-accent);
+  background: var(--surface-2);
+}
+.autosave-option input {
+  margin-top: 3px;
+  flex-shrink: 0;
+}
+.autosave-option > span {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.autosave-section {
+  margin-top: 16px;
+}
+.autosave-limits {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+  gap: 12px;
+}
+.autosave-limits .field {
+  margin-bottom: 0;
+}
+.autosave-limit label {
+  font-size: 13px;
+  color: var(--text-dim);
+}
+.autosave-warning {
+  color: var(--red);
+  font-size: 13px;
+}
+.autosave-contacts {
+  margin-top: 8px;
+}
+.autosave-contact-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex: 1;
+  cursor: pointer;
+}
+.autosave-contact-row input {
+  flex-shrink: 0;
+}
+
 /* History row status as colored text (no separate icon system). */
 .hist-status {
   font-size: 12px;

@@ -12,7 +12,14 @@ import { PeerConnection, type ConnectionType } from "../peer";
 import type { FolderEntry } from "../fileTransfer";
 import { api } from "../api";
 import { useAuth } from "../auth/AuthContext";
-import { nativeStreamingAvailable, type AutoSaveConfig } from "../transfer/native";
+import { nativeStreamingAvailable } from "../transfer/native";
+import {
+  basenameOfPath,
+  evaluateAutoSave,
+  normalizeAutoSaveConfig,
+  type AutoSaveConfig,
+  type AutoSaveDecision,
+} from "../transfer/autoSavePolicy";
 import { humanReason, TransferError } from "../transfer/errors";
 import {
   notifyTransferComplete,
@@ -113,7 +120,7 @@ export function PresenceProvider({ children, onTransferComplete }: Props) {
     releasesRef.current.clear();
     for (const release of pending) void release().catch(() => {});
   }, []);
-  const autoSaveEnabledRef = useRef(false);
+  const autoSaveConfigRef = useRef<AutoSaveConfig | null>(null);
   const notifiedReceiveStartRef = useRef<Set<string>>(new Set());
   const statusSourceRef = useRef(`presence-${Math.random().toString(36).slice(2)}`);
   const activeSendsRef = useRef<Map<string, { name: string; size: number; peerId: string | null }>>(
@@ -267,13 +274,30 @@ export function PresenceProvider({ children, onTransferComplete }: Props) {
     if (import.meta.env.DEV || import.meta.env.VITE_TEST_HOOKS === "1" || window.owlsend?.__tauriSpike) {
       (window as unknown as { __peer?: PeerConnection }).__peer = peer;
     }
-    peer.setAutoSaveConfig(autoSaveEnabledRef.current);
-
     const native = typeof window !== "undefined" ? window.owlsend : undefined;
-    const applyAutoSave = (cfg: AutoSaveConfig | null | undefined) => {
-      if (cancelled || !cfg) return;
-      autoSaveEnabledRef.current = Boolean(cfg.enabled);
-      peer.setAutoSaveConfig(autoSaveEnabledRef.current);
+    // Evaluate the local policy for each incoming transfer using the
+    // server-attested peer identity of the current call. No identity (code
+    // rooms, older signaling servers) is never auto-saved.
+    const evaluateForPeer = (kind: "file" | "folder", sizeBytes: number): AutoSaveDecision => {
+      const cfg = autoSaveConfigRef.current;
+      if (!cfg || !native?.isDesktop) {
+        return { autoSave: false, conflictPolicy: "rename", conflictAction: "save" };
+      }
+      const identity = peer.getPeerIdentity();
+      return evaluateAutoSave(cfg, {
+        peerKind: identity ? identity.kind : "unknown",
+        peerUserId: identity?.userId ?? null,
+        peerDeviceId: identity?.kind === "device" ? identity.deviceId ?? null : null,
+        selfUserId: user?.id ?? null,
+        kind,
+        sizeBytes,
+      });
+    };
+    peer.setAutoSavePolicy(evaluateForPeer);
+
+    const applyAutoSave = (raw: unknown) => {
+      if (cancelled || !raw) return;
+      autoSaveConfigRef.current = normalizeAutoSaveConfig(raw);
     };
     const refreshAutoSave = () => {
       if (!native?.autoSaveGet) return;
@@ -529,23 +553,34 @@ export function PresenceProvider({ children, onTransferComplete }: Props) {
         verified: file.verified,
         legacy: file.legacy,
         savedPath: file.savedPath,
+        savedName: file.savedName,
+        senderName: file.senderName,
+        autoSaveNote: file.autoSaveNote,
         release: file.release,
         failed: false,
         canceled: false,
         reason: undefined,
       });
-      // Desktop auto-save: this is the contact (presence) path, so it's eligible.
-      // New shells stream straight to disk during receive (savedPath is already
-      // set). An older shell without streaming IPC only gets a bounded fallback.
+      // Desktop auto-save: the streaming sink handles the normal path during
+      // receive (savedPath is already set). An older shell without streaming IPC
+      // only gets a bounded whole-bytes fallback, gated by the same policy.
       const native = typeof window !== "undefined" ? window.owlsend : undefined;
       const blob = file.blob;
-      if (!file.savedPath && autoSaveEnabledRef.current && native?.isDesktop && blob) {
-        if (native.autoSaveFile && blob.size <= TRANSFER_LIMITS.maxInMemoryBytes) {
+      const decision = evaluateForPeer("file", file.size);
+      if (!file.savedPath && !file.autoSaveNote && decision.autoSave && native?.isDesktop && blob) {
+        if (!nativeStreamingAvailable(native) && native.autoSaveFile && blob.size <= TRANSFER_LIMITS.maxInMemoryBytes) {
           void (async () => {
             try {
               const bytes = new Uint8Array(await blob.arrayBuffer());
               const res = await native.autoSaveFile!({ name: file.name, bytes });
-              if (res.saved && res.path) upsertTransfer(file.id, { id: file.id, savedPath: res.path });
+              if (res.saved && res.path) {
+                upsertTransfer(file.id, {
+                  id: file.id,
+                  savedPath: res.path,
+                  savedName: res.name ?? basenameOfPath(res.path),
+                  senderName: res.senderName ?? file.name,
+                });
+              }
             } catch {
               /* fall back to the in-app Save button */
             }
@@ -556,14 +591,15 @@ export function PresenceProvider({ children, onTransferComplete }: Props) {
       }
       completeRef.current?.({
         id: file.id,
-        name: file.name,
+        name: file.savedName || file.name,
+        savedName: file.savedName,
         size: file.size,
         direction: "receive",
         counterpartUserId: counterpartUserId(),
         status: "completed",
       });
       if (!file.savedPath) {
-        notifyTransferComplete(file.name, formatBytes(file.size), "receive");
+        notifyTransferComplete(file.savedName || file.name, formatBytes(file.size), "receive");
       }
     };
     peer.onFolderStart = (start, direction) => {
@@ -678,10 +714,14 @@ export function PresenceProvider({ children, onTransferComplete }: Props) {
         verified: folder.verified,
         legacy: folder.legacy,
         savedPath: folder.savedPath,
+        savedName: folder.savedName,
+        senderName: folder.senderName,
+        autoSaveNote: folder.autoSaveNote,
       });
       completeRef.current?.({
         id: folder.folderId,
-        name: folderHistoryName(folder.folderName, folder.totalFiles ?? folder.files.length),
+        name: folderHistoryName(folder.savedName || folder.folderName, folder.totalFiles ?? folder.files.length),
+        savedName: folder.savedName,
         size: folder.totalBytes ?? folder.files.reduce((n, f) => n + f.blob.size, 0),
         direction: "receive",
         counterpartUserId: counterpartUserId(),
@@ -690,16 +730,25 @@ export function PresenceProvider({ children, onTransferComplete }: Props) {
       if (!folder.savedPath) {
         const folderCount = folder.totalFiles ?? folder.files.length;
         notifyTransferComplete(
-          `${folder.folderName}/`,
+          `${folder.savedName || folder.folderName}/`,
           `${folderCount} files`,
           "receive",
           folderCount,
         );
       }
       // Desktop auto-save: new shells streamed into the folder during receive
-      // (savedPath is set). An older shell only gets a bounded whole-tree fallback.
+      // (savedPath is set). An older shell only gets a bounded whole-tree
+      // fallback, gated by the same local policy.
       const native = typeof window !== "undefined" ? window.owlsend : undefined;
-      if (!folder.savedPath && autoSaveEnabledRef.current && native?.isDesktop && native.autoSaveFolder) {
+      const decision = evaluateForPeer("folder", folder.totalBytes ?? folder.files.reduce((n, f) => n + f.blob.size, 0));
+      if (
+        !folder.savedPath &&
+        !folder.autoSaveNote &&
+        decision.autoSave &&
+        native?.isDesktop &&
+        native.autoSaveFolder &&
+        !nativeStreamingAvailable(native)
+      ) {
         const total = folder.files.reduce((n, f) => n + f.blob.size, 0);
         if (total <= TRANSFER_LIMITS.maxInMemoryFolderBytes) {
           void (async () => {
@@ -715,13 +764,18 @@ export function PresenceProvider({ children, onTransferComplete }: Props) {
                 files,
               });
               if (res.saved && res.path) {
-                upsertFolder(folder.folderId, { folderId: folder.folderId, savedPath: res.path });
+                upsertFolder(folder.folderId, {
+                  folderId: folder.folderId,
+                  savedPath: res.path,
+                  savedName: res.name ?? basenameOfPath(res.path),
+                  senderName: res.senderName ?? folder.folderName,
+                });
               }
             } catch {
               /* fall back to the in-app Save/zip */
             }
           })();
-        } else if (!nativeStreamingAvailable(native)) {
+        } else {
           setCallError(humanReason("desktop_outdated"));
         }
       }

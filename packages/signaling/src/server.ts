@@ -522,8 +522,16 @@ wss.on("connection", (socket, req) => {
             break;
           }
           notifyPeerLeft(paired.leftPeers);
-          send(socket, { type: "ready", initiator: true });
-          send(liveTarget, { type: "ready", initiator: false });
+          send(socket, {
+            type: "ready",
+            initiator: true,
+            peer: { kind: "contact", userId: message.targetUserId },
+          });
+          send(liveTarget, {
+            type: "ready",
+            initiator: false,
+            peer: { kind: "contact", userId: callerId },
+          });
           break;
         }
 
@@ -565,8 +573,21 @@ wss.on("connection", (socket, req) => {
             break;
           }
           notifyPeerLeft(paired.leftPeers);
-          send(socket, { type: "ready", initiator: true });
-          send(targetSocket, { type: "ready", initiator: false });
+          const callerDeviceId = getSocketDevice(socket);
+          send(socket, {
+            type: "ready",
+            initiator: true,
+            peer: { kind: "device", userId: callerId, deviceId: message.targetDeviceId },
+          });
+          send(targetSocket, {
+            type: "ready",
+            initiator: false,
+            peer: {
+              kind: "device",
+              userId: callerId,
+              ...(callerDeviceId ? { deviceId: callerDeviceId } : {}),
+            },
+          });
           break;
         }
 

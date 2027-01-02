@@ -4,6 +4,11 @@ import { canSaveFolder, saveFolderToDisk, downloadFolderAsZip } from "../fileTra
 import { formatBytes } from "../format";
 import { FolderIcon } from "../icons";
 import { FolderTree } from "./FolderTree";
+import {
+  autoSaveNoteText,
+  savedDisplayName,
+  savedNameDiffers,
+} from "../transfer/autoSavePolicy";
 
 // One collapsed row for a whole folder transfer ("photos/ — 12 of 47 files"),
 // expandable into a read-only tree of its files.
@@ -20,6 +25,9 @@ export function FolderRow({ folder }: { folder: FolderTransfer }) {
         : 0;
   const done = folder.done && !folder.failed && !folder.canceled;
   const canReceiveActions = done && folder.direction === "receive" && folder.incoming;
+  const shownName = savedDisplayName(folder.folderName, folder.savedName);
+  const renamed = savedNameDiffers(folder.folderName, folder.savedName);
+  const noteText = autoSaveNoteText(folder.autoSaveNote);
 
   async function save() {
     if (!folder.incoming) return;
@@ -40,12 +48,18 @@ export function FolderRow({ folder }: { folder: FolderTransfer }) {
         <span className="file-meta">
           <span className="file-name">
             {folder.direction === "send" ? "↑ " : "↓ "}
-            {folder.folderName}/
+            {shownName}/
           </span>
           <span className="file-sub">
             {folder.filesDone} of {folder.totalFiles} files ·{" "}
             {folder.done
-              ? `${folder.savedPath ? "Saved to disk" : formatBytes(folder.totalBytes)}${
+              ? `${
+                  folder.savedPath
+                    ? `Saved to disk${renamed ? ` · sent as ${folder.folderName}` : ""}`
+                    : noteText
+                      ? noteText
+                      : formatBytes(folder.totalBytes)
+                }${
                   folder.verified ? " · ✓ verified" : folder.legacy ? " · legacy (unverified)" : ""
                 }`
               : `${formatBytes(folder.bytesTransferred)} / ${formatBytes(folder.totalBytes)}`}

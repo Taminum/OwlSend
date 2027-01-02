@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod autosave;
 mod autostart;
 mod credentials;
 mod deep_link;
@@ -15,6 +16,12 @@ use std::{
     sync::Mutex,
 };
 
+use autosave::{
+    apply_patch, available_space, check_size_limit, existing_size, free_space_ok,
+    is_reserved_windows_name, merge_folder_overwrite, needed_bytes, place_temp_file,
+    resolve_conflict, sanitize_file_name, unique_path, AutoSaveBlock, AutoSaveConfig,
+    AutoSaveMode, AutoSavePatch, ConflictAction, ConflictOutcome, ConflictPolicy,
+};
 use credentials::{credentials_delete, credentials_get, credentials_set};
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
@@ -25,7 +32,7 @@ use tauri::{
     webview::{NewWindowResponse, PageLoadEvent},
     AppHandle, Manager, State, WebviewUrl, WebviewWindowBuilder, WindowEvent,
 };
-use tauri_plugin_dialog::DialogExt;
+use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind, MessageDialogResult};
 use tauri_plugin_opener::OpenerExt;
 
 const MAX_STREAM_CHUNK: usize = 8 * 1024 * 1024;
@@ -42,6 +49,8 @@ struct WriteHandle {
     final_path: Option<PathBuf>,
     expected_size: Option<u64>,
     written: u64,
+    overwrite_target: bool,
+    sender_name: Option<String>,
 }
 
 struct FolderStream {
@@ -49,6 +58,8 @@ struct FolderStream {
     final_root: PathBuf,
     raw_folder_name: String,
     safe_folder_name: String,
+    sender_name: String,
+    overwrite_merge: bool,
     #[allow(dead_code)]
     total_bytes: u64,
     entries: HashMap<String, u64>,
@@ -66,12 +77,6 @@ struct ReadHandle {
     size: u64,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
-struct AutoSaveConfig {
-    enabled: bool,
-    dir: String,
-}
-
 struct StateInner {
     roots: HashMap<u64, PathBuf>,
     last_save_root: Option<PathBuf>,
@@ -80,8 +85,6 @@ struct StateInner {
     reads: HashMap<u64, ReadHandle>,
     saved_paths: HashSet<PathBuf>,
     next_id: u64,
-    auto_save: AutoSaveConfig,
-    config_path: PathBuf,
     bridge_port: u16,
     bridge_token: String,
 }
@@ -125,11 +128,6 @@ struct PickedFolder {
 }
 
 #[derive(Deserialize)]
-struct AutoSavePatch {
-    enabled: Option<bool>,
-}
-
-#[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct AutoSaveFileArg {
     name: String,
@@ -156,6 +154,96 @@ struct AutoSaveResult {
     saved: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sender_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    renamed: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    message: Option<String>,
+}
+
+impl AutoSaveResult {
+    fn skipped(block: AutoSaveBlock, sender_name: Option<String>) -> Self {
+        Self {
+            saved: false,
+            path: None,
+            name: None,
+            sender_name,
+            renamed: None,
+            reason: Some(block.reason),
+            message: Some(block.message),
+        }
+    }
+
+    fn saved(
+        path: String,
+        name: String,
+        sender_name: Option<String>,
+        renamed: bool,
+    ) -> Self {
+        Self {
+            saved: true,
+            path: Some(path),
+            name: Some(name),
+            sender_name,
+            renamed: Some(renamed),
+            reason: None,
+            message: None,
+        }
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AutoSaveBegin {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    handle: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sender_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    size: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    declined: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    message: Option<String>,
+}
+
+impl AutoSaveBegin {
+    fn declined(block: AutoSaveBlock) -> Self {
+        Self {
+            handle: None,
+            path: None,
+            name: None,
+            sender_name: None,
+            size: None,
+            declined: Some(true),
+            reason: Some(block.reason),
+            message: Some(block.message),
+        }
+    }
+
+    fn saved(handle: u64, path: &Path, name: &str, sender_name: &str, size: u64) -> Self {
+        Self {
+            handle: Some(handle),
+            path: Some(path.to_string_lossy().to_string()),
+            name: Some(name.to_string()),
+            sender_name: Some(sender_name.to_string()),
+            size: Some(size),
+            declined: None,
+            reason: None,
+            message: None,
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -179,40 +267,6 @@ fn env_path(key: &str) -> Option<PathBuf> {
 
 fn canonical(path: &Path) -> Result<PathBuf, String> {
     dunce::canonicalize(path).map_err(|e| format!("cannot resolve path: {e}"))
-}
-
-fn sanitize_file_name(input: &str) -> String {
-    let base = input.rsplit(['/', '\\']).next().unwrap_or("");
-    let mut out: String = base
-        .chars()
-        .filter(|c| !c.is_control() && !matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*' | '/' | '\\'))
-        .collect();
-    while out.ends_with('.') || out.ends_with(' ') {
-        out.pop();
-    }
-    let trimmed = out.trim().trim_start_matches('.');
-    let mut name = if trimmed.is_empty() {
-        "download.bin".to_string()
-    } else {
-        trimmed.to_string()
-    };
-    if name.chars().count() > 180 {
-        name = name.chars().take(180).collect();
-    }
-    if is_reserved_windows_name(&name) {
-        name = format!("_{name}");
-    }
-    name
-}
-
-fn is_reserved_windows_name(segment: &str) -> bool {
-    let stem = segment.split('.').next().unwrap_or("").to_ascii_uppercase();
-    matches!(
-        stem.as_str(),
-        "CON" | "PRN" | "AUX" | "NUL"
-            | "COM1" | "COM2" | "COM3" | "COM4" | "COM5" | "COM6" | "COM7" | "COM8" | "COM9"
-            | "LPT1" | "LPT2" | "LPT3" | "LPT4" | "LPT5" | "LPT6" | "LPT7" | "LPT8" | "LPT9"
-    )
 }
 
 fn safe_relative_parts(rel: &str) -> Result<Vec<String>, String> {
@@ -264,27 +318,6 @@ fn resolve_within(root: &Path, rel: &str) -> Result<PathBuf, String> {
     Ok(target)
 }
 
-fn unique_path(dir: &Path, name: &str) -> PathBuf {
-    let candidate = dir.join(name);
-    if !candidate.exists() {
-        return candidate;
-    }
-    let path = Path::new(name);
-    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("file");
-    let ext = path
-        .extension()
-        .and_then(|s| s.to_str())
-        .map(|e| format!(".{e}"))
-        .unwrap_or_default();
-    for n in 1..100000 {
-        let c = dir.join(format!("{stem} ({n}){ext}"));
-        if !c.exists() {
-            return c;
-        }
-    }
-    dir.join(format!("{stem}-{}{ext}", std::process::id()))
-}
-
 fn mime_for(path: &Path) -> String {
     match path
         .extension()
@@ -327,6 +360,8 @@ fn open_write_handle(state: &State<'_, AppState>, path: &Path) -> Result<SavedFi
             final_path: None,
             expected_size: None,
             written: 0,
+            overwrite_target: true,
+            sender_name: None,
         },
     );
     inner.saved_paths.insert(canon.clone());
@@ -349,6 +384,8 @@ fn finish_write_handle(inner: &mut StateInner, handle: u64) -> Result<SavedFileI
         final_path,
         expected_size,
         written,
+        overwrite_target,
+        sender_name: _,
     } = wh;
     file.flush().map_err(|e| format!("flush failed: {e}"))?;
     drop(file);
@@ -359,19 +396,13 @@ fn finish_write_handle(inner: &mut StateInner, handle: u64) -> Result<SavedFileI
         }
     }
     let target = match final_path {
-        Some(fp) => {
-            if fp.exists() {
-                if let Ok(md) = fs::symlink_metadata(&fp) {
-                    if md.file_type().is_symlink() || is_reparse_point(&md) || md.is_dir() {
-                        let _ = fs::remove_file(&path);
-                        return Err("invalid path".to_string());
-                    }
-                }
-                fs::remove_file(&fp).map_err(|e| format!("cannot replace target: {e}"))?;
+        Some(fp) => match place_temp_file(&path, &fp, overwrite_target) {
+            Ok(actual) => actual,
+            Err(err) => {
+                let _ = fs::remove_file(&path);
+                return Err(err);
             }
-            fs::rename(&path, &fp).map_err(|e| format!("cannot finalize file: {e}"))?;
-            fp
-        }
+        },
         None => path,
     };
     let canon = canonical(&target)?;
@@ -454,15 +485,6 @@ fn walk_folder(
     }
     let _ = root;
     Ok(())
-}
-
-fn persist_auto_save(inner: &StateInner) {
-    if let Some(parent) = inner.config_path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    if let Ok(json) = serde_json::to_string_pretty(&inner.auto_save) {
-        let _ = fs::write(&inner.config_path, json);
-    }
 }
 
 // --- Loopback WebSocket data bridge -----------------------------------------
@@ -625,7 +647,7 @@ async fn pick_save_file(
     let safe_name = sanitize_file_name(suggested_name.as_deref().unwrap_or("download.bin"));
     let path = if let Some(dir) = env_path("OWLSEND_SPIKE_SAVE_DIR") {
         fs::create_dir_all(&dir).map_err(|e| format!("cannot create save dir: {e}"))?;
-        unique_path(&dir, &safe_name)
+        unique_path(&dir, &safe_name, false)
     } else {
         let mut builder = app.dialog().file().set_file_name(&safe_name);
         if let Ok(downloads) = app.path().download_dir() {
@@ -882,23 +904,153 @@ fn folder_parts(session: &FolderStream, relative_path: &str) -> Result<Vec<Strin
     Ok(parts)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ConflictChoice {
+    Overwrite,
+    Rename,
+    Skip,
+}
+
+fn ask_conflict(app: &AppHandle, target: &Path, is_folder: bool) -> ConflictChoice {
+    if let Ok(value) = std::env::var("OWLSEND_SPIKE_CONFLICT_ANSWER") {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "overwrite" => return ConflictChoice::Overwrite,
+            "rename" | "keepboth" | "keep_both" | "keep both" => return ConflictChoice::Rename,
+            "skip" => return ConflictChoice::Skip,
+            _ => {}
+        }
+    }
+    let label = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("item");
+    let kind = if is_folder { "folder" } else { "file" };
+    let message = format!(
+        "“{label}” already exists in the auto-save folder. Overwrite it, keep both (rename the incoming {kind}), or skip this {kind}?"
+    );
+    let result = app
+        .dialog()
+        .message(message)
+        .title("A file with the same name already exists")
+        .kind(MessageDialogKind::Warning)
+        .buttons(MessageDialogButtons::YesNoCancelCustom(
+            "Overwrite".to_string(),
+            "Keep both".to_string(),
+            "Skip".to_string(),
+        ))
+        .blocking_show_with_result();
+    match result {
+        MessageDialogResult::Custom(s) if s == "Overwrite" => ConflictChoice::Overwrite,
+        MessageDialogResult::Custom(s) if s == "Keep both" => ConflictChoice::Rename,
+        MessageDialogResult::Custom(s) if s == "Skip" => ConflictChoice::Skip,
+        MessageDialogResult::Yes => ConflictChoice::Overwrite,
+        MessageDialogResult::No => ConflictChoice::Rename,
+        _ => ConflictChoice::Skip,
+    }
+}
+
+fn autosave_config(state: &State<'_, shell::ShellState>) -> Result<AutoSaveConfig, String> {
+    let inner = state.0.lock().map_err(|_| "state unavailable".to_string())?;
+    let mut config = inner.settings.auto_save.clone();
+    config.normalize();
+    Ok(config)
+}
+
+fn mode_block(config: &AutoSaveConfig) -> Option<AutoSaveBlock> {
+    if config.is_active() {
+        return None;
+    }
+    Some(if config.mode == AutoSaveMode::Disabled {
+        AutoSaveBlock::new(
+            "mode_disabled",
+            "Automatic saving is disabled. Save the file manually.",
+        )
+    } else {
+        AutoSaveBlock::new(
+            "mode_ask",
+            "Automatic saving is set to ask. Save the file manually.",
+        )
+    })
+}
+
+fn no_dir_block() -> AutoSaveBlock {
+    AutoSaveBlock::new(
+        "no_dir",
+        "Choose an auto-save folder in Settings → Automatic save.",
+    )
+}
+
+fn resolve_with_answer(
+    app: &AppHandle,
+    dir: &Path,
+    name: &str,
+    policy: ConflictPolicy,
+    is_dir: bool,
+) -> ConflictOutcome {
+    match resolve_conflict(dir, name, policy, is_dir) {
+        ConflictOutcome::Ask => {
+            let choice = ask_conflict(app, &dir.join(name), is_dir);
+            match choice {
+                ConflictChoice::Overwrite => {
+                    resolve_conflict(dir, name, ConflictPolicy::Overwrite, is_dir)
+                }
+                ConflictChoice::Rename => {
+                    resolve_conflict(dir, name, ConflictPolicy::Rename, is_dir)
+                }
+                ConflictChoice::Skip => ConflictOutcome::Skip,
+            }
+        }
+        other => other,
+    }
+}
+
 #[tauri::command]
 async fn auto_save_stream_begin(
+    app: AppHandle,
     state: State<'_, AppState>,
+    shell_state: State<'_, shell::ShellState>,
     name: String,
     size: u64,
-) -> Result<Option<SavedFileInfo>, String> {
-    let (enabled, dir) = {
-        let inner = state.0.lock().map_err(|_| "state unavailable".to_string())?;
-        (inner.auto_save.enabled, PathBuf::from(&inner.auto_save.dir))
-    };
-    if !enabled {
-        return Ok(None);
+) -> Result<AutoSaveBegin, String> {
+    let config = autosave_config(&shell_state)?;
+    if let Some(block) = mode_block(&config) {
+        return Ok(AutoSaveBegin::declined(block));
     }
+    if config.dir.trim().is_empty() {
+        return Ok(AutoSaveBegin::declined(no_dir_block()));
+    }
+    if let Err(block) = check_size_limit(&config, false, size) {
+        return Ok(AutoSaveBegin::declined(block));
+    }
+    let dir = PathBuf::from(&config.dir);
     fs::create_dir_all(&dir).map_err(|e| format!("cannot create autosave dir: {e}"))?;
     let canon_dir = canonical(&dir)?;
-    let safe_name = sanitize_file_name(&name);
-    let final_path = unique_path(&canon_dir, &safe_name);
+    let sender_name = sanitize_file_name(&name);
+    let outcome = resolve_with_answer(&app, &canon_dir, &sender_name, config.conflict_policy, false);
+    let (target, actual_name, overwrite_target) = match outcome {
+        ConflictOutcome::Skip => {
+            return Ok(AutoSaveBegin::declined(AutoSaveBlock::new(
+                "skipped_exists",
+                "Skipped — already exists",
+            )))
+        }
+        ConflictOutcome::Ask => unreachable!(),
+        ConflictOutcome::Save { path, name, action } => {
+            (path, name, action == ConflictAction::Overwrite)
+        }
+    };
+    let existing = if overwrite_target {
+        existing_size(&target)
+    } else {
+        0
+    };
+    if let Err(block) = free_space_ok(
+        available_space(&canon_dir),
+        needed_bytes(size, existing),
+        config.min_free_mb,
+    ) {
+        return Ok(AutoSaveBegin::declined(block));
+    }
     let mut inner = state.0.lock().map_err(|_| "state unavailable".to_string())?;
     let id = inner.next_id;
     inner.next_id += 1;
@@ -913,17 +1065,20 @@ async fn auto_save_stream_begin(
         WriteHandle {
             file,
             path: temp_path,
-            final_path: Some(final_path.clone()),
+            final_path: Some(target.clone()),
             expected_size: Some(size),
             written: 0,
+            overwrite_target,
+            sender_name: Some(sender_name.clone()),
         },
     );
-    Ok(Some(SavedFileInfo {
-        handle: id,
-        path: final_path.to_string_lossy().to_string(),
-        name: safe_name,
-        size: 0,
-    }))
+    Ok(AutoSaveBegin::saved(
+        id,
+        &target,
+        &actual_name,
+        &sender_name,
+        size,
+    ))
 }
 
 #[tauri::command]
@@ -932,31 +1087,47 @@ async fn auto_save_stream_end(
     state: State<'_, AppState>,
     handle: u64,
 ) -> Result<AutoSaveResult, String> {
-    let (path, name, size) = {
+    let (info, sender_name) = {
         let mut inner = state.0.lock().map_err(|_| "state unavailable".to_string())?;
+        let sender = inner
+            .writes
+            .get(&handle)
+            .and_then(|w| w.sender_name.clone());
         let info = finish_write_handle(&mut inner, handle)?;
-        (info.path, info.name, info.size)
+        (info, sender)
     };
-    shell::notify_saved_file(&app, &name, size);
-    Ok(AutoSaveResult {
-        saved: true,
-        path: Some(path),
-    })
+    let renamed = sender_name
+        .as_deref()
+        .map(|sender| sender != info.name)
+        .unwrap_or(false);
+    shell::notify_saved_file(&app, &info.name, info.size);
+    Ok(AutoSaveResult::saved(
+        info.path,
+        info.name,
+        sender_name,
+        renamed,
+    ))
 }
 
 #[tauri::command]
 async fn auto_save_folder_stream_begin(
+    app: AppHandle,
     state: State<'_, AppState>,
+    shell_state: State<'_, shell::ShellState>,
     folder_name: String,
     total_bytes: u64,
-) -> Result<Option<HandleInfo>, String> {
-    let (enabled, dir) = {
-        let inner = state.0.lock().map_err(|_| "state unavailable".to_string())?;
-        (inner.auto_save.enabled, PathBuf::from(&inner.auto_save.dir))
-    };
-    if !enabled {
-        return Ok(None);
+) -> Result<AutoSaveBegin, String> {
+    let config = autosave_config(&shell_state)?;
+    if let Some(block) = mode_block(&config) {
+        return Ok(AutoSaveBegin::declined(block));
     }
+    if config.dir.trim().is_empty() {
+        return Ok(AutoSaveBegin::declined(no_dir_block()));
+    }
+    if let Err(block) = check_size_limit(&config, true, total_bytes) {
+        return Ok(AutoSaveBegin::declined(block));
+    }
+    let dir = PathBuf::from(&config.dir);
     fs::create_dir_all(&dir).map_err(|e| format!("cannot create autosave dir: {e}"))?;
     let canon_dir = canonical(&dir)?;
     let raw_folder_name = folder_name;
@@ -965,7 +1136,37 @@ async fn auto_save_folder_stream_begin(
     } else {
         sanitize_file_name(&raw_folder_name)
     };
-    let final_root = unique_path(&canon_dir, &safe_folder_name);
+    let outcome = resolve_with_answer(
+        &app,
+        &canon_dir,
+        &safe_folder_name,
+        config.conflict_policy,
+        true,
+    );
+    let (final_root, actual_name, overwrite_merge) = match outcome {
+        ConflictOutcome::Skip => {
+            return Ok(AutoSaveBegin::declined(AutoSaveBlock::new(
+                "skipped_exists",
+                "Skipped — already exists",
+            )))
+        }
+        ConflictOutcome::Ask => unreachable!(),
+        ConflictOutcome::Save { path, name, action } => {
+            (path, name, action == ConflictAction::Overwrite)
+        }
+    };
+    let existing = if overwrite_merge {
+        existing_size(&final_root)
+    } else {
+        0
+    };
+    if let Err(block) = free_space_ok(
+        available_space(&canon_dir),
+        needed_bytes(total_bytes, existing),
+        config.min_free_mb,
+    ) {
+        return Ok(AutoSaveBegin::declined(block));
+    }
     let mut inner = state.0.lock().map_err(|_| "state unavailable".to_string())?;
     let id = inner.next_id;
     inner.next_id += 1;
@@ -976,16 +1177,24 @@ async fn auto_save_folder_stream_begin(
         id,
         FolderStream {
             root,
-            final_root,
+            final_root: final_root.clone(),
             raw_folder_name,
-            safe_folder_name,
+            safe_folder_name: safe_folder_name.clone(),
+            sender_name: safe_folder_name.clone(),
+            overwrite_merge,
             total_bytes,
             entries: HashMap::new(),
             files_done: HashSet::new(),
             has_entries: false,
         },
     );
-    Ok(Some(HandleInfo { handle: id }))
+    Ok(AutoSaveBegin::saved(
+        id,
+        &final_root,
+        &actual_name,
+        &safe_folder_name,
+        total_bytes,
+    ))
 }
 
 #[tauri::command]
@@ -1029,6 +1238,8 @@ async fn auto_save_folder_stream_open_file(
             final_path: None,
             expected_size: None,
             written: 0,
+            overwrite_target: false,
+            sender_name: None,
         },
     );
     if let Some(session) = inner.folder_streams.get_mut(&handle) {
@@ -1055,7 +1266,12 @@ async fn auto_save_folder_stream_file_end(
             .writes
             .remove(&file_id)
             .ok_or_else(|| "invalid stream handle".to_string())?;
-        let WriteHandle { mut file, path, written, .. } = wh;
+        let WriteHandle {
+            mut file,
+            path,
+            written,
+            ..
+        } = wh;
         file.flush().map_err(|e| format!("flush failed: {e}"))?;
         drop(file);
         if written != size {
@@ -1142,7 +1358,7 @@ async fn auto_save_folder_stream_end(
     state: State<'_, AppState>,
     handle: u64,
 ) -> Result<AutoSaveResult, String> {
-    let (temp_root, final_root, has_entries, open_entries) = {
+    let (temp_root, final_root, has_entries, open_entries, overwrite_merge, sender_name, files_done) = {
         let inner = state.0.lock().map_err(|_| "state unavailable".to_string())?;
         let session = inner
             .folder_streams
@@ -1153,6 +1369,9 @@ async fn auto_save_folder_stream_end(
             session.final_root.clone(),
             session.has_entries,
             !session.entries.is_empty(),
+            session.overwrite_merge,
+            session.sender_name.clone(),
+            session.files_done.len() as u32,
         )
     };
     if open_entries {
@@ -1169,18 +1388,44 @@ async fn auto_save_folder_stream_end(
         return Ok(AutoSaveResult {
             saved: false,
             path: None,
+            name: None,
+            sender_name: Some(sender_name),
+            renamed: None,
+            reason: None,
+            message: None,
         });
     }
     drop(inner);
-    if final_root.exists() {
-        let _ = fs::remove_dir_all(&temp_root);
-        return Err("destination_exists".to_string());
-    }
-    fs::rename(&temp_root, &final_root).map_err(|e| {
-        let _ = fs::remove_dir_all(&temp_root);
-        format!("cannot finalize folder: {e}")
-    })?;
-    let canon = canonical(&final_root)?;
+    let actual_path = if final_root.exists() {
+        if overwrite_merge {
+            merge_folder_overwrite(&temp_root, &final_root).map_err(|err| {
+                let _ = fs::remove_dir_all(&temp_root);
+                err
+            })?;
+            final_root.clone()
+        } else {
+            let parent = final_root
+                .parent()
+                .ok_or_else(|| "invalid path".to_string())?;
+            let name = final_root
+                .file_name()
+                .and_then(|n| n.to_str())
+                .ok_or_else(|| "invalid path".to_string())?;
+            let unique = unique_path(parent, name, true);
+            fs::rename(&temp_root, &unique).map_err(|err| {
+                let _ = fs::remove_dir_all(&temp_root);
+                format!("cannot finalize folder: {err}")
+            })?;
+            unique
+        }
+    } else {
+        fs::rename(&temp_root, &final_root).map_err(|err| {
+            let _ = fs::remove_dir_all(&temp_root);
+            format!("cannot finalize folder: {err}")
+        })?;
+        final_root.clone()
+    };
+    let canon = canonical(&actual_path)?;
     {
         let mut inner = state.0.lock().map_err(|_| "state unavailable".to_string())?;
         inner.saved_paths.insert(canon.clone());
@@ -1190,12 +1435,15 @@ async fn auto_save_folder_stream_end(
         .and_then(|n| n.to_str())
         .unwrap_or("folder")
         .to_string();
-    let file_count = session.files_done.len() as u32;
-    shell::notify_saved_folder(&app, &name, file_count);
-    Ok(AutoSaveResult {
-        saved: true,
-        path: Some(canon.to_string_lossy().to_string()),
-    })
+    let renamed = name != sender_name;
+    let _ = session;
+    shell::notify_saved_folder(&app, &name, files_done);
+    Ok(AutoSaveResult::saved(
+        canon.to_string_lossy().to_string(),
+        name,
+        Some(sender_name),
+        renamed,
+    ))
 }
 
 #[tauri::command]
@@ -1233,10 +1481,12 @@ async fn write_folder_dir(state: State<'_, AppState>, relative_path: String) -> 
 
 #[tauri::command]
 async fn write_folder_file_stream_begin(
+    app: AppHandle,
     state: State<'_, AppState>,
+    shell_state: State<'_, shell::ShellState>,
     relative_path: String,
     size: u64,
-) -> Result<SavedFileInfo, String> {
+) -> Result<AutoSaveBegin, String> {
     let root = {
         let inner = state.0.lock().map_err(|_| "state unavailable".to_string())?;
         inner
@@ -1251,16 +1501,45 @@ async fn write_folder_file_stream_begin(
             return Err("invalid path".to_string());
         }
     }
-    if let Some(parent) = target.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("cannot create directory: {e}"))?;
-    }
-    let mut inner = state.0.lock().map_err(|_| "state unavailable".to_string())?;
-    let id = inner.next_id;
-    inner.next_id += 1;
     let parent = target
         .parent()
         .ok_or_else(|| "invalid path".to_string())?
         .to_path_buf();
+    fs::create_dir_all(&parent).map_err(|e| format!("cannot create directory: {e}"))?;
+    let config = autosave_config(&shell_state)?;
+    let sender_name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("file")
+        .to_string();
+    let outcome = resolve_with_answer(&app, &parent, &sender_name, config.conflict_policy, false);
+    let (actual_target, actual_name, overwrite_target) = match outcome {
+        ConflictOutcome::Skip => {
+            return Ok(AutoSaveBegin::declined(AutoSaveBlock::new(
+                "skipped_exists",
+                "Skipped — already exists",
+            )))
+        }
+        ConflictOutcome::Ask => unreachable!(),
+        ConflictOutcome::Save { path, name, action } => {
+            (path, name, action == ConflictAction::Overwrite)
+        }
+    };
+    let existing = if overwrite_target {
+        existing_size(&actual_target)
+    } else {
+        0
+    };
+    if let Err(block) = free_space_ok(
+        available_space(&parent),
+        needed_bytes(size, existing),
+        config.min_free_mb,
+    ) {
+        return Ok(AutoSaveBegin::declined(block));
+    }
+    let mut inner = state.0.lock().map_err(|_| "state unavailable".to_string())?;
+    let id = inner.next_id;
+    inner.next_id += 1;
     let temp_path = parent.join(format!(".owlsend-{id}.part"));
     let file = OpenOptions::new()
         .write(true)
@@ -1272,22 +1551,20 @@ async fn write_folder_file_stream_begin(
         WriteHandle {
             file,
             path: temp_path,
-            final_path: Some(target.clone()),
+            final_path: Some(actual_target.clone()),
             expected_size: Some(size),
             written: 0,
+            overwrite_target,
+            sender_name: Some(sender_name.clone()),
         },
     );
-    let name = target
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("file")
-        .to_string();
-    Ok(SavedFileInfo {
-        handle: id,
-        path: target.to_string_lossy().to_string(),
-        name,
-        size: 0,
-    })
+    Ok(AutoSaveBegin::saved(
+        id,
+        &actual_target,
+        &actual_name,
+        &sender_name,
+        size,
+    ))
 }
 
 #[tauri::command]
@@ -1300,68 +1577,108 @@ async fn write_folder_file_stream_end(
 }
 
 #[tauri::command]
-async fn auto_save_get(state: State<'_, AppState>) -> Result<AutoSaveConfig, String> {
-    let inner = state.0.lock().map_err(|_| "state unavailable".to_string())?;
-    Ok(inner.auto_save.clone())
+async fn auto_save_get(state: State<'_, shell::ShellState>) -> Result<AutoSaveConfig, String> {
+    autosave_config(&state)
 }
 
 #[tauri::command]
 async fn auto_save_set(
-    state: State<'_, AppState>,
+    state: State<'_, shell::ShellState>,
     patch: AutoSavePatch,
 ) -> Result<AutoSaveConfig, String> {
     let mut inner = state.0.lock().map_err(|_| "state unavailable".to_string())?;
-    if let Some(enabled) = patch.enabled {
-        inner.auto_save.enabled = enabled;
-    }
-    persist_auto_save(&inner);
-    Ok(inner.auto_save.clone())
+    apply_patch(&mut inner.settings.auto_save, patch);
+    inner.settings.auto_save.normalize();
+    settings::save_settings(&inner.settings_path, &inner.settings);
+    Ok(inner.settings.auto_save.clone())
 }
 
 #[tauri::command]
-async fn auto_save_pick_dir(app: AppHandle, state: State<'_, AppState>) -> Result<AutoSaveConfig, String> {
+async fn auto_save_pick_dir(
+    app: AppHandle,
+    state: State<'_, shell::ShellState>,
+) -> Result<AutoSaveConfig, String> {
     let dir = if let Some(dir) = env_path("OWLSEND_SPIKE_SAVE_DIR") {
         fs::create_dir_all(&dir).map_err(|e| format!("cannot create save dir: {e}"))?;
         dir
     } else {
         match app.dialog().file().blocking_pick_folder() {
             Some(fp) => fp.into_path().map_err(|_| "invalid folder path".to_string())?,
-            None => {
-                let inner = state.0.lock().map_err(|_| "state unavailable".to_string())?;
-                return Ok(inner.auto_save.clone());
-            }
+            None => return autosave_config(&state),
         }
     };
     let canon = canonical(&dir)?;
     let mut inner = state.0.lock().map_err(|_| "state unavailable".to_string())?;
-    inner.auto_save.dir = canon.to_string_lossy().to_string();
-    persist_auto_save(&inner);
-    Ok(inner.auto_save.clone())
+    inner.settings.auto_save.dir = canon.to_string_lossy().to_string();
+    settings::save_settings(&inner.settings_path, &inner.settings);
+    Ok(inner.settings.auto_save.clone())
 }
 
 #[tauri::command]
 async fn auto_save_save_file(
     app: AppHandle,
     state: State<'_, AppState>,
+    shell_state: State<'_, shell::ShellState>,
     arg: AutoSaveFileArg,
 ) -> Result<AutoSaveResult, String> {
     if arg.bytes.len() > MAX_AUTOSAVE_BYTES {
         return Err("file too large for autosave".to_string());
     }
-    let (enabled, dir) = {
-        let inner = state.0.lock().map_err(|_| "state unavailable".to_string())?;
-        (inner.auto_save.enabled, PathBuf::from(&inner.auto_save.dir))
-    };
-    if !enabled {
-        return Ok(AutoSaveResult {
-            saved: false,
-            path: None,
-        });
+    let config = autosave_config(&shell_state)?;
+    if let Some(block) = mode_block(&config) {
+        return Ok(AutoSaveResult::skipped(block, None));
     }
+    if config.dir.trim().is_empty() {
+        return Ok(AutoSaveResult::skipped(no_dir_block(), None));
+    }
+    if let Err(block) = check_size_limit(&config, false, arg.bytes.len() as u64) {
+        return Ok(AutoSaveResult::skipped(block, None));
+    }
+    let dir = PathBuf::from(&config.dir);
     fs::create_dir_all(&dir).map_err(|e| format!("cannot create autosave dir: {e}"))?;
-    let target = unique_path(&dir, &sanitize_file_name(&arg.name));
-    fs::write(&target, &arg.bytes).map_err(|e| format!("write failed: {e}"))?;
-    let canon = canonical(&target)?;
+    let canon_dir = canonical(&dir)?;
+    let sender_name = sanitize_file_name(&arg.name);
+    let outcome = resolve_with_answer(&app, &canon_dir, &sender_name, config.conflict_policy, false);
+    let (target, overwrite) = match outcome {
+        ConflictOutcome::Skip => {
+            return Ok(AutoSaveResult::skipped(
+                AutoSaveBlock::new("skipped_exists", "Skipped — already exists"),
+                Some(sender_name),
+            ))
+        }
+        ConflictOutcome::Ask => unreachable!(),
+        ConflictOutcome::Save { path, action, .. } => {
+            (path, action == ConflictAction::Overwrite)
+        }
+    };
+    let existing = if overwrite {
+        existing_size(&target)
+    } else {
+        0
+    };
+    if let Err(block) = free_space_ok(
+        available_space(&canon_dir),
+        needed_bytes(arg.bytes.len() as u64, existing),
+        config.min_free_mb,
+    ) {
+        return Ok(AutoSaveResult::skipped(block, Some(sender_name)));
+    }
+    let id = {
+        let mut inner = state.0.lock().map_err(|_| "state unavailable".to_string())?;
+        let id = inner.next_id;
+        inner.next_id += 1;
+        id
+    };
+    let temp_path = canon_dir.join(format!(".owlsend-{id}.part"));
+    fs::write(&temp_path, &arg.bytes).map_err(|e| format!("write failed: {e}"))?;
+    let actual = match place_temp_file(&temp_path, &target, overwrite) {
+        Ok(path) => path,
+        Err(err) => {
+            let _ = fs::remove_file(&temp_path);
+            return Err(err);
+        }
+    };
+    let canon = canonical(&actual)?;
     {
         let mut inner = state.0.lock().map_err(|_| "state unavailable".to_string())?;
         inner.saved_paths.insert(canon.clone());
@@ -1371,41 +1688,89 @@ async fn auto_save_save_file(
         .and_then(|n| n.to_str())
         .unwrap_or("file")
         .to_string();
+    let renamed = file_name != sender_name;
     shell::notify_saved_file(&app, &file_name, arg.bytes.len() as u64);
-    Ok(AutoSaveResult {
-        saved: true,
-        path: Some(canon.to_string_lossy().to_string()),
-    })
+    Ok(AutoSaveResult::saved(
+        canon.to_string_lossy().to_string(),
+        file_name,
+        Some(sender_name),
+        renamed,
+    ))
 }
 
 #[tauri::command]
 async fn auto_save_save_folder(
     app: AppHandle,
     state: State<'_, AppState>,
+    shell_state: State<'_, shell::ShellState>,
     arg: AutoSaveFolderArg,
 ) -> Result<AutoSaveResult, String> {
     let total: usize = arg.files.iter().map(|f| f.bytes.len()).sum();
     if total > MAX_AUTOSAVE_BYTES {
         return Err("folder too large for autosave".to_string());
     }
-    let (enabled, dir) = {
-        let inner = state.0.lock().map_err(|_| "state unavailable".to_string())?;
-        (inner.auto_save.enabled, PathBuf::from(&inner.auto_save.dir))
-    };
-    if !enabled {
-        return Ok(AutoSaveResult {
-            saved: false,
-            path: None,
-        });
+    let config = autosave_config(&shell_state)?;
+    if let Some(block) = mode_block(&config) {
+        return Ok(AutoSaveResult::skipped(block, None));
     }
+    if config.dir.trim().is_empty() {
+        return Ok(AutoSaveResult::skipped(no_dir_block(), None));
+    }
+    if let Err(block) = check_size_limit(&config, true, total as u64) {
+        return Ok(AutoSaveResult::skipped(block, None));
+    }
+    let dir = PathBuf::from(&config.dir);
     fs::create_dir_all(&dir).map_err(|e| format!("cannot create autosave dir: {e}"))?;
-    let folder_name = sanitize_file_name(&arg.folder_name);
-    let root = unique_path(&dir, &folder_name);
-    fs::create_dir_all(&root).map_err(|e| format!("cannot create folder: {e}"))?;
-    let canon_root = canonical(&root)?;
+    let canon_dir = canonical(&dir)?;
+    let raw_folder_name = arg.folder_name;
+    let safe_folder_name = if raw_folder_name.trim().is_empty() {
+        "folder".to_string()
+    } else {
+        sanitize_file_name(&raw_folder_name)
+    };
+    let outcome = resolve_with_answer(
+        &app,
+        &canon_dir,
+        &safe_folder_name,
+        config.conflict_policy,
+        true,
+    );
+    let (final_root, overwrite_merge) = match outcome {
+        ConflictOutcome::Skip => {
+            return Ok(AutoSaveResult::skipped(
+                AutoSaveBlock::new("skipped_exists", "Skipped — already exists"),
+                Some(safe_folder_name),
+            ))
+        }
+        ConflictOutcome::Ask => unreachable!(),
+        ConflictOutcome::Save { path, action, .. } => {
+            (path, action == ConflictAction::Overwrite)
+        }
+    };
+    let existing = if overwrite_merge {
+        existing_size(&final_root)
+    } else {
+        0
+    };
+    if let Err(block) = free_space_ok(
+        available_space(&canon_dir),
+        needed_bytes(total as u64, existing),
+        config.min_free_mb,
+    ) {
+        return Ok(AutoSaveResult::skipped(block, Some(safe_folder_name)));
+    }
+    let id = {
+        let mut inner = state.0.lock().map_err(|_| "state unavailable".to_string())?;
+        let id = inner.next_id;
+        inner.next_id += 1;
+        id
+    };
+    let temp_root = canon_dir.join(format!(".owlsend-folder-{id}"));
+    fs::create_dir_all(&temp_root).map_err(|e| format!("cannot create folder: {e}"))?;
+    let canon_temp = canonical(&temp_root)?;
     for f in &arg.files {
         let parts = safe_relative_parts(&f.relative_path)?;
-        let rel = if parts.first().map(|s| s.as_str()) == Some(folder_name.as_str()) {
+        let rel = if parts.first().map(|s| s.as_str()) == Some(safe_folder_name.as_str()) {
             parts[1..].join("/")
         } else {
             parts.join("/")
@@ -1413,21 +1778,56 @@ async fn auto_save_save_folder(
         if rel.is_empty() {
             continue;
         }
-        let target = resolve_within(&canon_root, &rel)?;
+        let target = resolve_within(&canon_temp, &rel)?;
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent).map_err(|e| format!("cannot create directory: {e}"))?;
         }
         fs::write(&target, &f.bytes).map_err(|e| format!("write failed: {e}"))?;
     }
+    let actual_path = if final_root.exists() {
+        if overwrite_merge {
+            merge_folder_overwrite(&canon_temp, &final_root)?;
+            final_root.clone()
+        } else {
+            let parent = final_root
+                .parent()
+                .ok_or_else(|| "invalid path".to_string())?;
+            let name = final_root
+                .file_name()
+                .and_then(|n| n.to_str())
+                .ok_or_else(|| "invalid path".to_string())?;
+            let unique = unique_path(parent, name, true);
+            fs::rename(&canon_temp, &unique).map_err(|e| {
+                let _ = fs::remove_dir_all(&canon_temp);
+                format!("cannot finalize folder: {e}")
+            })?;
+            unique
+        }
+    } else {
+        fs::rename(&canon_temp, &final_root).map_err(|e| {
+            let _ = fs::remove_dir_all(&canon_temp);
+            format!("cannot finalize folder: {e}")
+        })?;
+        final_root.clone()
+    };
+    let canon = canonical(&actual_path)?;
     {
         let mut inner = state.0.lock().map_err(|_| "state unavailable".to_string())?;
-        inner.saved_paths.insert(canon_root.clone());
+        inner.saved_paths.insert(canon.clone());
     }
+    let folder_name = canon
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("folder")
+        .to_string();
+    let renamed = folder_name != safe_folder_name;
     shell::notify_saved_folder(&app, &folder_name, arg.files.len() as u32);
-    Ok(AutoSaveResult {
-        saved: true,
-        path: Some(canon_root.to_string_lossy().to_string()),
-    })
+    Ok(AutoSaveResult::saved(
+        canon.to_string_lossy().to_string(),
+        folder_name,
+        Some(safe_folder_name),
+        renamed,
+    ))
 }
 
 #[tauri::command]
@@ -1553,7 +1953,6 @@ fn run() {
                     .app_config_dir()
                     .unwrap_or_else(|_| std::env::temp_dir().join("owlsend-tauri-spike"))
             };
-            let config_path = config_dir.join("autosave.json");
             let settings_path = config_dir.join("settings.json");
             let window_path = config_dir.join("window.json");
             let default_dir = handle
@@ -1561,13 +1960,6 @@ fn run() {
                 .download_dir()
                 .unwrap_or_else(|_| std::env::temp_dir())
                 .join("OwlSend");
-            let auto_save = fs::read_to_string(&config_path)
-                .ok()
-                .and_then(|raw| serde_json::from_str::<AutoSaveConfig>(&raw).ok())
-                .unwrap_or(AutoSaveConfig {
-                    enabled: false,
-                    dir: default_dir.to_string_lossy().to_string(),
-                });
             let bridge_listener = std::net::TcpListener::bind(("127.0.0.1", 0))
                 .map_err(|e| format!("bridge bind failed: {e}"))?;
             let bridge_port = bridge_listener
@@ -1582,7 +1974,11 @@ fn run() {
                 uuid::Uuid::new_v4().simple(),
                 uuid::Uuid::new_v4().simple()
             );
-            app.manage(shell::ShellState::new(settings_path, window_path));
+            app.manage(shell::ShellState::new(
+                settings_path,
+                window_path,
+                default_dir,
+            ));
             app.manage(AppState(Mutex::new(StateInner {
                 roots: HashMap::new(),
                 last_save_root: None,
@@ -1591,8 +1987,6 @@ fn run() {
                 reads: HashMap::new(),
                 saved_paths: HashSet::new(),
                 next_id: 1,
-                auto_save,
-                config_path,
                 bridge_port,
                 bridge_token: bridge_token.clone(),
             })));

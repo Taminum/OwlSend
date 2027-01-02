@@ -46,8 +46,12 @@ pub struct ShellInner {
 }
 
 impl ShellState {
-    pub fn new(settings_path: PathBuf, window_path: PathBuf) -> Self {
-        let settings = settings::load_settings(&settings_path);
+    pub fn new(settings_path: PathBuf, window_path: PathBuf, default_autosave_dir: PathBuf) -> Self {
+        let mut settings = settings::load_settings(&settings_path);
+        if settings.auto_save.dir.trim().is_empty() {
+            settings.auto_save.dir = default_autosave_dir.to_string_lossy().to_string();
+            settings::save_settings(&settings_path, &settings);
+        }
         let geometry = window_state::load(&window_path);
         Self(Mutex::new(ShellInner {
             settings,
