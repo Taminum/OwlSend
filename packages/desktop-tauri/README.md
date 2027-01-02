@@ -101,10 +101,12 @@ clients ship in parallel and is not checked by this script.
 - **Uninstall:** Apps & features → OwlSend → Uninstall, or
   `%LOCALAPPDATA%\OwlSend\uninstall.exe`. Tick **Delete the application data**
   to also remove `%APPDATA%\com.owlsend.desktop` (settings) and
-  `%LOCALAPPDATA%\com.owlsend.desktop` (WebView2 data). Silent clean uninstall:
-  `uninstall.exe /S /DELETEAPPDATA`. Without that option, app data is kept.
-  Uninstall also removes the Start with Windows `Run` value and the
-  `owlsend://` protocol handler when it still points at this installation.
+  `%LOCALAPPDATA%\com.owlsend.desktop` (WebView2 data) and all OwlSend session
+  tokens (`owlsend.auth:*`) from the Windows Credential Manager. Silent clean
+  uninstall: `uninstall.exe /S /DELETEAPPDATA`. Without that option, app data
+  and stored tokens are kept. Uninstall also removes the Start with Windows
+  `Run` value, the `owlsend://` protocol handler when it still points at this
+  installation, and any leftover WebView2 installer files in `%TEMP%`.
 - **Portable:** unzip `OwlSend_<version>_x64-portable.zip` and run
   `OwlSend.exe`; WebView2 Runtime must already be installed. App data still
   lives in the same `%APPDATA%` / `%LOCALAPPDATA%` folders.
