@@ -10,6 +10,11 @@ import { useWakeLock } from "../wakeLock";
 import { useTransferTitle } from "../transferTitle";
 import { onFileDragStart } from "../dragOut";
 import { DownloadLink } from "./DownloadLink";
+import {
+  autoSaveNoteText,
+  savedDisplayName,
+  savedNameDiffers,
+} from "../transfer/autoSavePolicy";
 
 // Floating panel that surfaces contact (presence) transfers from anywhere in the
 // app, so an incoming file is visible no matter which view you're on.
@@ -38,7 +43,7 @@ export function GlobalTransfers() {
     (t) =>
       !t.failed &&
       !t.canceled &&
-      (t.direction === "send" ? t.size > 0 && t.transferred < t.size : !t.blob),
+      (t.direction === "send" ? t.size > 0 && t.transferred < t.size : !t.blob && !t.savedPath),
   );
   const active = inFlight.length > 0 || folders.some((f) => !f.done && !f.failed && !f.canceled);
   const totalSize = inFlight.reduce((s, t) => s + t.size, 0);
@@ -90,7 +95,10 @@ export function GlobalTransfers() {
           </div>
           <div className="modal-body" style={{ display: "block" }}>
             <ul className="file-list">
-              {received.map((t) => (
+              {received.map((t) => {
+                const shownName = savedDisplayName(t.name || "file", t.savedName);
+                const renamed = savedNameDiffers(t.name || "file", t.savedName);
+                return (
                 <li key={t.id} className="file-row">
                   <FileIcon size={18} className="file-icon" />
                   <span className="file-meta">
@@ -99,14 +107,15 @@ export function GlobalTransfers() {
                           сам pop-up содержимое по-прежнему не показывает. */}
                       {t.blob ? (
                         <button className="linklike" onClick={() => setPreview(t)} title="Предпросмотр">
-                          {t.name || "file"}
+                          {shownName}
                         </button>
                       ) : (
-                        t.name || "file"
+                        shownName
                       )}
                     </span>
                     <span className="file-sub">
                       {formatBytes(t.size)}
+                      {renamed ? ` · sent as ${t.name}` : ""}
                       {t.verified ? " · ✓ verified" : t.legacy ? " · legacy (unverified)" : ""}
                     </span>
                   </span>
@@ -120,13 +129,14 @@ export function GlobalTransfers() {
                     </button>
                   ) : (
                     t.blob && (
-                      <DownloadLink className="btn btn-primary btn-sm" blob={t.blob} name={t.name}>
+                      <DownloadLink className="btn btn-primary btn-sm" blob={t.blob} name={shownName}>
                         <ReceiveIcon size={14} /> Save
                       </DownloadLink>
                     )
                   )}
                 </li>
-              ))}
+                );
+              })}
             </ul>
           </div>
         </div>
@@ -209,14 +219,28 @@ export function GlobalTransfers() {
               t.canceled ||
               (t.direction === "send" ? pct >= 100 && t.verified !== undefined : Boolean(t.blob || t.savedPath));
             const canPreview = t.direction === "receive" && Boolean(t.blob) && !t.failed && !t.canceled;
+            const shownName = savedDisplayName(t.name || "file", t.savedName);
+            const renamed = savedNameDiffers(t.name || "file", t.savedName);
+            const noteText = autoSaveNoteText(t.autoSaveNote);
+            const subParts: string[] = [];
+            if (done) {
+              if (t.savedPath) {
+                subParts.push("Saved to disk");
+                if (renamed) subParts.push(`sent as ${t.name}`);
+              } else if (noteText) {
+                subParts.push(noteText);
+              } else {
+                subParts.push(formatBytes(t.size));
+              }
+              if (t.verified) subParts.push("✓ verified");
+              else if (t.legacy) subParts.push("legacy");
+            }
             const subText = t.failed
               ? t.canceled
                 ? "Canceled"
                 : `Failed${t.reason ? ` — ${t.reason}` : ""}`
               : done
-                ? `${t.savedPath ? "Saved to disk" : formatBytes(t.size)}${
-                    t.verified ? " · ✓ verified" : t.legacy ? " · legacy" : ""
-                  }`
+                ? subParts.join(" · ")
                 : `${pct}%`;
             return (
               <li key={t.id} className="file-row" style={{ display: "block" }}>
@@ -226,10 +250,10 @@ export function GlobalTransfers() {
                     <span className="file-name">
                       {canPreview ? (
                         <button className="linklike" onClick={() => setPreview(t)}>
-                          {t.name}
+                          {shownName}
                         </button>
                       ) : (
-                        `${t.direction === "send" ? "↑" : "↓"} ${t.name || "file"}`
+                        `${t.direction === "send" ? "↑" : "↓"} ${shownName}`
                       )}
                     </span>
                     <span className={`file-sub${t.failed ? " failed-tag" : ""}`}>{subText}</span>
@@ -247,7 +271,7 @@ export function GlobalTransfers() {
                     <DownloadLink
                       className="file-action"
                       blob={t.blob}
-                      name={t.name}
+                      name={shownName}
                       title="Download (or drag me to a folder)"
                       draggable
                       onDragStart={(e) => onFileDragStart(e, t)}

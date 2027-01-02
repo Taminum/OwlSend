@@ -50,6 +50,7 @@ import {
   SinkError,
   createFileSink,
   createFolderSink,
+  nativeAutoSaveWillHandle,
   reasonFromError,
   type EntryMeta,
   type EntrySink,
@@ -59,7 +60,6 @@ import {
   type SinkEnvironment,
 } from "./sinks";
 import { checkStorageSpace, isOpfsSupported } from "../opfs/opfsWriter";
-import { nativeStreamingAvailable } from "./native";
 import type {
   FolderProgress,
   FolderStart,
@@ -631,7 +631,7 @@ export class TransferReceiver {
           manifest.dirs,
         );
       } else {
-        const native = this.sinkEnv.nativeAutoSave && this.sinkEnv.nativeStreaming && nativeStreamingAvailable();
+        const native = nativeAutoSaveWillHandle(this.sinkEnv, "file", manifest.totalBytes);
         if (!native) {
           if (isOpfsSupported()) {
             await checkStorageSpace(manifest.totalBytes);
@@ -763,6 +763,9 @@ export class TransferReceiver {
       await this.failV2(reason, false);
       return;
     }
+    if (runtime.sink.autoSaveNote && !artifact.autoSaveNote) {
+      artifact.autoSaveNote = runtime.sink.autoSaveNote;
+    }
     runtime.artifact = artifact;
     st.delivered.set(msg.id, artifact);
     this.send({
@@ -787,6 +790,9 @@ export class TransferReceiver {
           verified: true,
           legacy: false,
           savedPath: artifact.savedPath,
+          savedName: artifact.savedName,
+          senderName: artifact.senderName,
+          autoSaveNote: artifact.autoSaveNote,
           release: artifact.release,
         });
       }
@@ -829,6 +835,9 @@ export class TransferReceiver {
         await this.failV2(reason, false);
         return;
       }
+      if (st.folderSink?.autoSaveNote && !folderResult.autoSaveNote) {
+        folderResult.autoSaveNote = st.folderSink.autoSaveNote;
+      }
       const files: IncomingFolder["files"] = [];
       for (const entry of st.manifest.entries) {
         const artifact = st.delivered.get(entry.id);
@@ -846,6 +855,9 @@ export class TransferReceiver {
         verified: true,
         legacy: false,
         savedPath: folderResult.savedPath,
+        savedName: folderResult.savedName,
+        senderName: folderResult.senderName,
+        autoSaveNote: folderResult.autoSaveNote,
         release: folderResult.release,
       });
     }
@@ -1383,6 +1395,9 @@ export class TransferReceiver {
         }
         const folderId = folder.folderId;
         const folderName = folder.folderName;
+        if (folder.folderSink.autoSaveNote && !result.autoSaveNote) {
+          result.autoSaveNote = folder.folderSink.autoSaveNote;
+        }
         this.legacyFolder = null;
         this.onFolder({
           folderId,
@@ -1394,6 +1409,9 @@ export class TransferReceiver {
           verified: false,
           legacy: true,
           savedPath: result.savedPath,
+          savedName: result.savedName,
+          senderName: result.senderName,
+          autoSaveNote: result.autoSaveNote,
           release: result.release,
         });
         this.onTransferDelivered({ transferId: folderId, kind: "folder", legacy: true });
@@ -1418,6 +1436,9 @@ export class TransferReceiver {
     } catch (err) {
       fail(reasonFromError(err));
     }
+    if (lf.sink.autoSaveNote && !artifact!.autoSaveNote) {
+      artifact!.autoSaveNote = lf.sink.autoSaveNote;
+    }
     if (!artifact!.blob && !artifact!.savedPath) {
       fail("write_failed");
     }
@@ -1431,6 +1452,9 @@ export class TransferReceiver {
       verified: false,
       legacy: true,
       savedPath: artifact!.savedPath,
+      savedName: artifact!.savedName,
+      senderName: artifact!.senderName,
+      autoSaveNote: artifact!.autoSaveNote,
       release: artifact!.release,
     };
     this.legacyFile = null;

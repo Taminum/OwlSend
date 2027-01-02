@@ -196,15 +196,44 @@
     return map;
   }
 
+  function beginResult(res) {
+    if (!res) return { declined: true, reason: "unavailable", message: "Auto-save is unavailable." };
+    if (res.declined || res.handle === undefined || res.handle === null) {
+      return {
+        declined: true,
+        reason: res.reason,
+        message: res.message,
+      };
+    }
+    return {
+      handle: String(res.handle),
+      path: res.path,
+      name: res.name,
+      senderName: res.senderName,
+      size: res.size,
+    };
+  }
+
+  function saveResult(res) {
+    if (!res) return { saved: false };
+    return {
+      saved: Boolean(res.saved),
+      path: res.path,
+      name: res.name,
+      senderName: res.senderName,
+      renamed: res.renamed,
+      reason: res.reason,
+      message: res.message,
+    };
+  }
+
   const autoSaveStream = {
     begin: async ({ name, size }) => {
       const res = await invoke("auto_save_stream_begin", {
         name: String(name || "file"),
         size: Number(size) || 0,
       });
-      return res
-        ? { handle: String(res.handle), path: res.path, name: res.name, size: res.size }
-        : null;
+      return beginResult(res);
     },
     write: async ({ handle, chunk }) => {
       await streamWrite(Number(handle), chunk);
@@ -213,7 +242,7 @@
       const h = Number(handle);
       await drainStream(h);
       const res = await invoke("auto_save_stream_end", { handle: h });
-      return { saved: Boolean(res && res.saved), path: res && res.path };
+      return saveResult(res);
     },
     abort: async ({ handle }) => {
       await streamAbort(Number(handle));
@@ -226,9 +255,10 @@
         folderName: String(folderName || "folder"),
         totalBytes: Number(totalBytes) || 0,
       });
-      if (!res) return null;
-      folderStreams.set(String(res.handle), new Map());
-      return { handle: String(res.handle) };
+      const out = beginResult(res);
+      if (out.declined) return out;
+      folderStreams.set(out.handle, new Map());
+      return out;
     },
     write: async ({ handle, relativePath, chunk }) => {
       const fh = String(handle);
@@ -273,7 +303,7 @@
       }
       const res = await invoke("auto_save_folder_stream_end", { handle: Number(fh) });
       folderStreams.delete(fh);
-      return { saved: Boolean(res && res.saved), path: res && res.path };
+      return saveResult(res);
     },
     abort: async ({ handle }) => {
       const fh = String(handle);
@@ -300,7 +330,7 @@
         relativePath: String(relativePath),
         size: Number(size) || 0,
       });
-      return { handle: String(res.handle), path: res.path };
+      return beginResult(res);
     },
     chunk: async ({ handle, chunk }) => {
       await streamWrite(Number(handle), chunk);
@@ -380,7 +410,19 @@
     showInFolder: (token) => invoke("reveal_path", { token }),
     deviceName: () => invoke("device_name"),
     autoSaveGet: () => invoke("auto_save_get"),
-    autoSaveSet: (patch) => invoke("auto_save_set", { patch: { enabled: Boolean(patch && patch.enabled) } }),
+    autoSaveSet: (patch) => {
+      const next = {};
+      if (patch && typeof patch.enabled === "boolean") next.enabled = patch.enabled;
+      if (patch && patch.mode !== undefined) next.mode = String(patch.mode);
+      if (patch && patch.conflictPolicy !== undefined) next.conflictPolicy = String(patch.conflictPolicy);
+      if (patch && typeof patch.maxFileMb === "number") next.maxFileMb = patch.maxFileMb;
+      if (patch && typeof patch.maxFolderMb === "number") next.maxFolderMb = patch.maxFolderMb;
+      if (patch && typeof patch.minFreeMb === "number") next.minFreeMb = patch.minFreeMb;
+      if (patch && Array.isArray(patch.trustedContacts)) {
+        next.trustedContacts = patch.trustedContacts.map((id) => String(id));
+      }
+      return invoke("auto_save_set", { patch: next });
+    },
     autoSavePickDir: () => invoke("auto_save_pick_dir"),
     autoSaveFile: (arg) =>
       invoke("auto_save_save_file", {

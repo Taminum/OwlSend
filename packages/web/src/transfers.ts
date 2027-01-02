@@ -1,4 +1,5 @@
 import type { IncomingFolder } from "./fileTransfer";
+import type { AutoSaveNote } from "./transfer/autoSavePolicy";
 import { humanReason } from "./transfer/errors";
 
 export interface Transfer {
@@ -10,6 +11,9 @@ export interface Transfer {
   blob?: Blob; // received file bytes; object URLs are minted on demand and revoked
   mimeType?: string; // set on received files, for preview
   savedPath?: string; // set when the desktop shell auto-saved it to disk
+  savedName?: string; // actual name on disk after conflict resolution (rename)
+  senderName?: string; // name proposed by the sender
+  autoSaveNote?: AutoSaveNote; // why auto-save was skipped (limit, conflict, ...)
   speed?: number; // live transfer speed in bytes/sec (smoothed); null while calibrating
   etaSeconds?: number; // estimated seconds remaining
   rateHistory?: number[]; // recent rate samples, for the speedometer sparkline
@@ -41,6 +45,9 @@ export interface FolderTransfer {
   legacy?: boolean;
   incoming?: IncomingFolder; // received folder, for save/zip
   savedPath?: string; // set when the desktop shell auto-saved it to disk
+  savedName?: string;
+  senderName?: string;
+  autoSaveNote?: AutoSaveNote;
   // The manifest in send order, for the folder tree view. Files stream
   // sequentially in this order, so index < filesDone == that file is done.
   entries?: { relativePath: string; size: number }[];
@@ -51,6 +58,7 @@ export interface FolderTransfer {
 export interface CompletedTransfer {
   id: string;
   name: string;
+  savedName?: string;
   size: number;
   direction: "send" | "receive";
   counterpartUserId: string | null;

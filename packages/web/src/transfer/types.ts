@@ -1,4 +1,5 @@
 import type { TransferKind } from "@owlsend/shared";
+import type { AutoSaveNote } from "./autoSavePolicy";
 
 export type ProtocolMode = "pending" | "v2" | "legacy" | "incompatible";
 
@@ -33,6 +34,13 @@ export interface IncomingFile {
   verified?: boolean;
   legacy?: boolean;
   savedPath?: string;
+  // Name actually written to disk (differs from the sender's `name` after a
+  // conflict rename). `senderName` is the sanitized name the sender proposed.
+  savedName?: string;
+  senderName?: string;
+  // Why auto-save did not happen (limit, skipped conflict, ...) when the bytes
+  // fell back to staging and must be saved manually.
+  autoSaveNote?: AutoSaveNote;
   release?: () => Promise<void>;
 }
 
@@ -69,6 +77,9 @@ export interface IncomingFolder {
   verified?: boolean;
   legacy?: boolean;
   savedPath?: string;
+  savedName?: string;
+  senderName?: string;
+  autoSaveNote?: AutoSaveNote;
   release?: () => Promise<void>;
 }
 

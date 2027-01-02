@@ -7,11 +7,26 @@
 import { TRANSFER_LIMITS } from "@owlsend/shared";
 import { OpfsSession, NotEnoughSpaceError, isOpfsSupported, releaseOpfsRoot } from "../opfs/opfsWriter";
 import { getNative, nativeStreamingAvailable, type OwlSendNative } from "./native";
+import { basenameOfPath, type AutoSaveDecision, type AutoSaveNote } from "./autoSavePolicy";
 
 export class SinkError extends Error {
   constructor(readonly reason: string, message?: string) {
     super(message ?? reason);
     this.name = "SinkError";
+  }
+}
+
+// The native auto-save sink declined this transfer (limit, free space, skipped
+// conflict, ...). The receiver falls back to OPFS/memory staging and surfaces
+// the reason so the user can still save manually.
+export class AutoSaveDecline extends Error {
+  constructor(
+    readonly reason: string,
+    message: string,
+    readonly skipped = false,
+  ) {
+    super(message);
+    this.name = "AutoSaveDecline";
   }
 }
 
@@ -37,6 +52,9 @@ export interface SinkArtifact {
   size: number;
   mimeType: string;
   savedPath?: string;
+  savedName?: string;
+  senderName?: string;
+  autoSaveNote?: AutoSaveNote;
   release?: () => Promise<void>;
   opfs?: { rootName: string; entryKey: string };
 }
@@ -44,6 +62,7 @@ export interface SinkArtifact {
 export interface EntrySink {
   readonly kind: "opfs" | "memory" | "native";
   readonly resumable: boolean;
+  autoSaveNote?: AutoSaveNote;
   write(offset: number, data: Uint8Array): Promise<void>;
   finalize(expectedSize: number): Promise<SinkArtifact>;
   abort(): Promise<void>;
@@ -51,11 +70,15 @@ export interface EntrySink {
 
 export interface FolderSinkResult {
   savedPath?: string;
+  savedName?: string;
+  senderName?: string;
+  autoSaveNote?: AutoSaveNote;
   release?: () => Promise<void>;
 }
 
 export interface FolderSink {
   readonly kind: "opfs" | "memory" | "native";
+  autoSaveNote?: AutoSaveNote;
   entrySink(entry: EntryMeta): EntrySink;
   finalize(): Promise<FolderSinkResult>;
   abort(): Promise<void>;
@@ -65,9 +88,41 @@ export interface SinkEnvironment {
   // Contact-flow desktop auto-save enabled (main-process config).
   nativeAutoSave: boolean;
   nativeStreaming: boolean;
+  // Per-transfer policy: decides eligibility from the server-attested peer
+  // identity, trust allowlist, size/free-space limits and conflict rule.
+  autoSavePolicy?: (kind: "file" | "folder", sizeBytes: number) => AutoSaveDecision;
 }
 
 export const DEFAULT_SINK_ENV: SinkEnvironment = { nativeAutoSave: false, nativeStreaming: false };
+
+function nativeDecision(
+  env: SinkEnvironment,
+  kind: "file" | "folder",
+  sizeBytes: number,
+): AutoSaveDecision {
+  if (env.autoSavePolicy) return env.autoSavePolicy(kind, sizeBytes);
+  return {
+    autoSave: env.nativeAutoSave,
+    conflictPolicy: "rename",
+    conflictAction: "save",
+  };
+}
+
+// Whether the receiver should skip the OPFS quota pre-check because the native
+// auto-save sink (Rust checks real disk space) will handle the bytes.
+export function nativeAutoSaveWillHandle(
+  env: SinkEnvironment,
+  kind: "file" | "folder",
+  sizeBytes: number,
+): boolean {
+  const native = getNative();
+  return Boolean(
+    nativeDecision(env, kind, sizeBytes).autoSave &&
+      env.nativeStreaming &&
+      native &&
+      nativeStreamingAvailable(native),
+  );
+}
 
 function exactBuffer(data: Uint8Array): ArrayBuffer {
   if (data.byteOffset === 0 && data.byteLength === data.buffer.byteLength) {
@@ -343,6 +398,8 @@ class NativeFileSink implements EntrySink {
     private readonly native: OwlSendNative,
     private readonly handle: string,
     private readonly meta: EntryMeta,
+    private readonly plannedName?: string,
+    private readonly plannedSenderName?: string,
   ) {
     this.buffer = new ChunkAccumulator(async (chunk) => {
       await native.autoSaveStreamWrite!({ handle: this.handle, chunk });
@@ -351,8 +408,14 @@ class NativeFileSink implements EntrySink {
 
   static async create(native: OwlSendNative, meta: EntryMeta): Promise<NativeFileSink> {
     const res = await native.autoSaveStreamBegin!({ name: meta.relativePath, size: meta.size });
-    if (!res || typeof res.handle !== "string") throw new SinkError("autosave_disabled");
-    return new NativeFileSink(native, res.handle, meta);
+    if (!res || res.declined || typeof res.handle !== "string") {
+      throw new AutoSaveDecline(
+        res?.reason || "autosave_disabled",
+        res?.message || "Auto-save is not available.",
+        res?.reason === "skipped_exists",
+      );
+    }
+    return new NativeFileSink(native, res.handle, meta, res.name, res.senderName);
   }
 
   async write(offset: number, data: Uint8Array): Promise<void> {
@@ -366,8 +429,19 @@ class NativeFileSink implements EntrySink {
       await this.buffer.flushNow();
       const res = await this.native.autoSaveStreamEnd!({ handle: this.handle });
       this.finished = true;
-      if (!res?.saved) throw new SinkError("autosave_disabled");
-      return { size: expectedSize, mimeType: this.meta.mimeType, savedPath: res.path };
+      if (!res?.saved) {
+        throw new SinkError(res?.reason || "autosave_disabled", res?.message);
+      }
+      const senderName = res.senderName ?? this.plannedSenderName ?? this.meta.relativePath;
+      return {
+        size: expectedSize,
+        mimeType: this.meta.mimeType,
+        savedPath: res.path,
+        savedName: res.name ?? this.plannedName ?? basenameOfPath(res.path),
+        senderName,
+        autoSaveNote:
+          res.reason && res.message ? { reason: res.reason, message: res.message } : undefined,
+      };
     } catch (err) {
       await this.native.autoSaveStreamAbort!({ handle: this.handle }).catch(() => {});
       this.finished = true;
@@ -433,6 +507,8 @@ export class NativeFolderSink implements FolderSink {
   private constructor(
     readonly native: OwlSendNative,
     readonly handle: string,
+    private readonly plannedName?: string,
+    private readonly plannedSenderName?: string,
   ) {}
 
   static async create(
@@ -442,8 +518,14 @@ export class NativeFolderSink implements FolderSink {
     dirs: string[],
   ): Promise<NativeFolderSink> {
     const res = await native.autoSaveFolderStreamBegin!({ folderName, totalBytes });
-    if (!res || typeof res.handle !== "string") throw new SinkError("autosave_disabled");
-    const sink = new NativeFolderSink(native, res.handle);
+    if (!res || res.declined || typeof res.handle !== "string") {
+      throw new AutoSaveDecline(
+        res?.reason || "autosave_disabled",
+        res?.message || "Auto-save is not available.",
+        res?.reason === "skipped_exists",
+      );
+    }
+    const sink = new NativeFolderSink(native, res.handle, res.name, res.senderName);
     try {
       for (const dir of dirs) {
         await native.autoSaveFolderStreamDir!({ handle: sink.handle, relativePath: dir });
@@ -461,8 +543,14 @@ export class NativeFolderSink implements FolderSink {
 
   async finalize(): Promise<FolderSinkResult> {
     const res = await this.native.autoSaveFolderStreamEnd!({ handle: this.handle });
-    if (!res?.saved) throw new SinkError("autosave_disabled");
-    return { savedPath: res.path };
+    if (!res?.saved) throw new SinkError(res?.reason || "autosave_disabled", res?.message);
+    return {
+      savedPath: res.path,
+      savedName: res.name ?? this.plannedName ?? basenameOfPath(res.path),
+      senderName: res.senderName ?? this.plannedSenderName,
+      autoSaveNote:
+        res.reason && res.message ? { reason: res.reason, message: res.message } : undefined,
+    };
   }
 
   async abort(): Promise<void> {
@@ -476,18 +564,50 @@ export function memoryOnlyFallback(): boolean {
   return !isOpfsSupported();
 }
 
+async function createStagedFileSink(rootName: string, meta: EntryMeta): Promise<EntrySink> {
+  if (isOpfsSupported()) return OpfsFileSink.create(rootName, meta);
+  if (meta.size > TRANSFER_LIMITS.maxInMemoryBytes) throw new SinkError("sink_too_large");
+  return new MemoryFileSink(meta);
+}
+
+async function createStagedFolderSink(
+  rootName: string,
+  totalBytes: number,
+): Promise<FolderSink> {
+  if (isOpfsSupported()) return OpfsFolderSink.create(rootName, totalBytes);
+  if (totalBytes > TRANSFER_LIMITS.maxInMemoryFolderBytes) throw new SinkError("sink_too_large");
+  return new MemoryFolderSink(totalBytes);
+}
+
 export async function createFileSink(
   env: SinkEnvironment,
   rootName: string,
   meta: EntryMeta,
 ): Promise<EntrySink> {
   const native = getNative();
-  if (env.nativeAutoSave && env.nativeStreaming && native && nativeStreamingAvailable(native)) {
-    return NativeFileSink.create(native, meta);
+  const decision = nativeDecision(env, "file", meta.size);
+  if (
+    decision.autoSave &&
+    env.nativeStreaming &&
+    native &&
+    nativeStreamingAvailable(native)
+  ) {
+    try {
+      return await NativeFileSink.create(native, meta);
+    } catch (err) {
+      if (!(err instanceof AutoSaveDecline)) throw err;
+      const fallback = await createStagedFileSink(rootName, meta);
+      fallback.autoSaveNote = {
+        reason: err.reason,
+        message: err.message || "Auto-save skipped.",
+        skipped: err.skipped,
+      };
+      return fallback;
+    }
   }
-  if (isOpfsSupported()) return OpfsFileSink.create(rootName, meta);
-  if (meta.size > TRANSFER_LIMITS.maxInMemoryBytes) throw new SinkError("sink_too_large");
-  return new MemoryFileSink(meta);
+  const fallback = await createStagedFileSink(rootName, meta);
+  if (decision.note) fallback.autoSaveNote = decision.note;
+  return fallback;
 }
 
 export async function createFolderSink(
@@ -498,12 +618,29 @@ export async function createFolderSink(
   dirs: string[],
 ): Promise<FolderSink> {
   const native = getNative();
-  if (env.nativeAutoSave && env.nativeStreaming && native && nativeStreamingAvailable(native)) {
-    return NativeFolderSink.create(native, folderName, totalBytes, dirs);
+  const decision = nativeDecision(env, "folder", totalBytes);
+  if (
+    decision.autoSave &&
+    env.nativeStreaming &&
+    native &&
+    nativeStreamingAvailable(native)
+  ) {
+    try {
+      return await NativeFolderSink.create(native, folderName, totalBytes, dirs);
+    } catch (err) {
+      if (!(err instanceof AutoSaveDecline)) throw err;
+      const fallback = await createStagedFolderSink(rootName, totalBytes);
+      fallback.autoSaveNote = {
+        reason: err.reason,
+        message: err.message || "Auto-save skipped.",
+        skipped: err.skipped,
+      };
+      return fallback;
+    }
   }
-  if (isOpfsSupported()) return OpfsFolderSink.create(rootName, totalBytes);
-  if (totalBytes > TRANSFER_LIMITS.maxInMemoryFolderBytes) throw new SinkError("sink_too_large");
-  return new MemoryFolderSink(totalBytes);
+  const fallback = await createStagedFolderSink(rootName, totalBytes);
+  if (decision.note) fallback.autoSaveNote = decision.note;
+  return fallback;
 }
 
 // Describe the active receive strategy for the UI (honest capability display).

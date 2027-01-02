@@ -1,22 +1,45 @@
 // Typed surface of the Electron preload bridge (window.owlsend). Streaming
 // methods are optional so an older shell degrades explicitly instead of being
 // handed whole-file byte arrays (which would defeat bounded memory).
+import type { AutoSaveConfig, AutoSavePatch } from "./autoSavePolicy";
 
-export interface AutoSaveConfig {
-  enabled: boolean;
-  dir: string;
-}
+export type {
+  AutoSaveConfig,
+  AutoSaveMode,
+  AutoSaveNote,
+  AutoSavePatch,
+  ConflictPolicy,
+} from "./autoSavePolicy";
 
 export interface StreamBeginResult {
   handle: string;
   path?: string;
   name?: string;
+  senderName?: string;
   size?: number;
+  declined?: boolean;
+  reason?: string;
+  message?: string;
 }
 
 export interface StreamEndResult {
   saved: boolean;
   path?: string;
+  name?: string;
+  senderName?: string;
+  renamed?: boolean;
+  reason?: string;
+  message?: string;
+}
+
+export interface AutoSaveWriteResult {
+  saved: boolean;
+  path?: string;
+  name?: string;
+  senderName?: string;
+  renamed?: boolean;
+  reason?: string;
+  message?: string;
 }
 
 export type CloseBehavior = "tray" | "quit";
@@ -96,13 +119,13 @@ export interface OwlSendNative {
   writeFolderFile: (arg: { relativePath: string; bytes: Uint8Array }) => Promise<boolean>;
   deviceName?: () => Promise<{ name: string; platform: string }>;
   autoSaveGet?: () => Promise<AutoSaveConfig>;
-  autoSaveSet?: (patch: { enabled?: boolean }) => Promise<AutoSaveConfig>;
+  autoSaveSet?: (patch: AutoSavePatch) => Promise<AutoSaveConfig>;
   autoSavePickDir?: () => Promise<AutoSaveConfig>;
-  autoSaveFile?: (arg: { name: string; bytes: Uint8Array }) => Promise<{ saved: boolean; path?: string }>;
+  autoSaveFile?: (arg: { name: string; bytes: Uint8Array }) => Promise<AutoSaveWriteResult>;
   autoSaveFolder?: (arg: {
     folderName: string;
     files: { relativePath: string; bytes: Uint8Array }[];
-  }) => Promise<{ saved: boolean; path?: string }>;
+  }) => Promise<AutoSaveWriteResult>;
   showInFolder?: (fullPath: string) => Promise<boolean>;
 
   // Streaming auto-save (contact flow): main chooses the directory, the

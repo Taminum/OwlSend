@@ -14,6 +14,11 @@ import { onFileDragStart } from "../dragOut";
 import { QrScannerModal } from "./QrScannerModal";
 import { CameraIcon } from "../icons";
 import { DownloadLink } from "./DownloadLink";
+import {
+  autoSaveNoteText,
+  savedDisplayName,
+  savedNameDiffers,
+} from "../transfer/autoSavePolicy";
 
 export function ReceiveView({ onComplete }: { onComplete?: (t: CompletedTransfer) => void }) {
   const { connected, connectionType, transfers, folders, error, joinRoom, setPassphrase, cancelTransfer, clearTransfers } =
@@ -209,14 +214,28 @@ export function ReceiveView({ onComplete }: { onComplete?: (t: CompletedTransfer
             {received.map((t) => {
               const pct = t.size ? Math.round((t.transferred / t.size) * 100) : 0;
               const done = Boolean(t.blob || t.savedPath) && !t.failed && !t.canceled;
+              const shownName = savedDisplayName(t.name, t.savedName);
+              const renamed = savedNameDiffers(t.name, t.savedName);
+              const noteText = autoSaveNoteText(t.autoSaveNote);
+              const statusParts: string[] = [];
+              if (done) {
+                if (t.savedPath) {
+                  statusParts.push("Saved to disk");
+                  if (renamed) statusParts.push(`sent as ${t.name}`);
+                } else if (noteText) {
+                  statusParts.push(noteText);
+                } else {
+                  statusParts.push(formatBytes(t.size));
+                }
+                if (t.verified) statusParts.push("✓ verified");
+                else if (t.legacy) statusParts.push("legacy (unverified)");
+              }
               const statusText = t.failed
                 ? t.canceled
                   ? "Canceled"
                   : `Failed${t.reason ? ` — ${t.reason}` : ""}`
                 : done
-                  ? `${t.savedPath ? "Saved to disk" : formatBytes(t.size)}${
-                      t.verified ? " · ✓ verified" : t.legacy ? " · legacy (unverified)" : ""
-                    }`
+                  ? statusParts.join(" · ")
                   : `${pct}%`;
               return (
                 <li key={t.id} className="file-row">
@@ -225,10 +244,10 @@ export function ReceiveView({ onComplete }: { onComplete?: (t: CompletedTransfer
                     <span className="file-name">
                       {done && t.blob ? (
                         <button className="linklike" onClick={() => setPreview(t)}>
-                          {t.name}
+                          {shownName}
                         </button>
                       ) : (
-                        t.name
+                        shownName
                       )}
                     </span>
                     <span className={`file-sub${t.failed ? " failed-tag" : ""}`}>{statusText}</span>
@@ -248,7 +267,7 @@ export function ReceiveView({ onComplete }: { onComplete?: (t: CompletedTransfer
                         <button
                           className="btn btn-ghost btn-sm"
                           title="Save to a location on disk"
-                          onClick={() => void saveFileToDisk(t.blob!, t.name)}
+                          onClick={() => void saveFileToDisk(t.blob!, shownName)}
                         >
                           Save…
                         </button>
@@ -256,7 +275,7 @@ export function ReceiveView({ onComplete }: { onComplete?: (t: CompletedTransfer
                       <DownloadLink
                         className="file-action"
                         blob={t.blob}
-                        name={t.name}
+                        name={shownName}
                         title="Download (or drag me to a folder)"
                         draggable
                         onDragStart={(e) => onFileDragStart(e, t)}

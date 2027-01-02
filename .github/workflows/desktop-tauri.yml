@@ -73,6 +73,9 @@ jobs:
             node packages/desktop-tauri/scripts/check-version.mjs --tag "${{ github.ref_name }}"
           fi
 
+      - name: Rust unit tests
+        run: cargo test --manifest-path packages/desktop-tauri/src-tauri/Cargo.toml
+
       - name: Build web bundle, online/offline installers and portable zip
         run: pnpm --filter @owlsend/desktop-tauri build:installers
 
