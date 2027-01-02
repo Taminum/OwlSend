@@ -24,6 +24,9 @@ export interface ReceiveProgress {
 
 export interface IncomingFile {
   id: string;
+  // P2P transfer id shared with the sender (v2). Marks `id` (the manifest
+  // entry id) as the row id both peers use to correlate history rows.
+  transferId?: string;
   name: string;
   size: number;
   mimeType: string;
@@ -69,6 +72,9 @@ export interface FolderProgress {
 
 export interface IncomingFolder {
   folderId: string;
+  // P2P transfer id shared with the sender (v2); marks `folderId` as the shared
+  // history row id the recipient can attach its saved name to.
+  transferId?: string;
   folderName: string;
   files: { relativePath: string; blob: Blob; opfs?: { rootName: string; entryKey: string } }[];
   dirs?: string[];

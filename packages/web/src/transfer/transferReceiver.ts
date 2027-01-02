@@ -782,6 +782,7 @@ export class TransferReceiver {
       if (artifact.blob || artifact.savedPath) {
         this.onFile({
           id: runtime.meta.id,
+          transferId: st.transferId,
           name: st.kind === "file" ? runtime.meta.relativePath : basename(runtime.meta.relativePath),
           size: runtime.meta.size,
           mimeType: runtime.meta.mimeType,
@@ -847,6 +848,7 @@ export class TransferReceiver {
       }
       this.onFolder({
         folderId: st.transferId,
+        transferId: st.transferId,
         folderName: st.manifest.folderName,
         files,
         dirs: st.manifest.dirs,

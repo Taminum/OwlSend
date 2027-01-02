@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { api, type ApiTransfer } from "../../api";
 import type { Transfer } from "../../transfers";
+import { savedDisplayName, savedNameDiffers } from "../../transfer/autoSavePolicy";
 import { formatBytes } from "../../format";
 import { SendIcon, ReceiveIcon } from "../../icons";
 
@@ -54,18 +55,23 @@ export function RecentActivityPanel({ live, refreshKey }: { live: Transfer[]; re
               </li>
             );
           })}
-          {recent.map((t) => (
-            <li key={t.id} className="recent-row">
-              <div className="recent-head">
-                <span className="recent-name">
-                  {t.direction === "sent" ? <SendIcon size={12} /> : <ReceiveIcon size={12} />} {t.fileName}
-                </span>
-                <span className={`recent-sub ${t.status === "failed" ? "failed" : ""}`}>
-                  {t.status === "failed" ? "failed" : formatBytes(Number(t.fileSize))}
-                </span>
-              </div>
-            </li>
-          ))}
+          {recent.map((t) => {
+            const savedName = t.savedName ?? undefined;
+            const shownName = savedDisplayName(t.fileName, savedName);
+            const renamed = savedNameDiffers(t.fileName, savedName);
+            return (
+              <li key={t.id} className="recent-row">
+                <div className="recent-head">
+                  <span className="recent-name" title={renamed ? `sent as ${t.fileName}` : undefined}>
+                    {t.direction === "sent" ? <SendIcon size={12} /> : <ReceiveIcon size={12} />} {shownName}
+                  </span>
+                  <span className={`recent-sub ${t.status === "failed" ? "failed" : ""}`}>
+                    {t.status === "failed" ? "failed" : formatBytes(Number(t.fileSize))}
+                  </span>
+                </div>
+              </li>
+            );
+          })}
         </ul>
       )}
     </div>

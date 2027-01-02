@@ -325,8 +325,10 @@ export function useTransferSession(onComplete?: (t: CompletedTransfer) => void) 
         });
         completeRef.current?.({
           id: file.id,
+          transferId: file.transferId,
           name: file.savedName || file.name,
           savedName: file.savedName,
+          senderName: file.senderName ?? file.name,
           size: file.size,
           direction: "receive",
           counterpartUserId: null,

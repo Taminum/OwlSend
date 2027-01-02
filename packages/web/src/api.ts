@@ -67,6 +67,9 @@ export interface ApiTransfer {
   id: string;
   direction: "sent" | "received";
   fileName: string;
+  // Actual name saved on the recipient's disk after conflict resolution; only
+  // returned to the recipient (absent on older servers).
+  savedName?: string | null;
   fileSize: string;
   status: "completed" | "failed";
   failureReason: string | null;
@@ -168,7 +171,14 @@ export const api = {
     fileSize: number | string;
     status: "completed" | "failed";
     failureReason?: string;
+    clientTransferId?: string;
+    selfSend?: boolean;
   }) => req<{ transfer: ApiTransfer }>("/transfers", { method: "POST", body: JSON.stringify(b) }),
+  updateTransferSavedName: (clientTransferId: string, savedName: string) =>
+    req<{ transfer: ApiTransfer }>(`/transfers/by-client/${encodeURIComponent(clientTransferId)}`, {
+      method: "PATCH",
+      body: JSON.stringify({ savedName }),
+    }),
   deleteTransfer: (id: string) => req<{ ok: true }>(`/transfers/${id}`, { method: "DELETE" }),
 
   // device pairing — requesting side (fresh device)

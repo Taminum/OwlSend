@@ -1,6 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api, type ApiTransfer } from "../api";
+import { useAuth } from "../auth/AuthContext";
 import { usePresence } from "../presence/PresenceContext";
+import { flushPendingSavedNames } from "../savedNames";
+import { savedDisplayName, savedNameDiffers } from "../transfer/autoSavePolicy";
 import { formatBytes } from "../format";
 import { Avatar } from "./Avatar";
 import { FileIcon, XIcon, SendIcon } from "../icons";
@@ -15,11 +18,13 @@ function relativeTime(iso: string): string {
 }
 
 export function HistoryPanel({ refreshKey }: { refreshKey: number }) {
+  const { user } = useAuth();
   const { online, sendToContact } = usePresence();
   const [transfers, setTransfers] = useState<ApiTransfer[]>([]);
   const [loaded, setLoaded] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const resendTargetRef = useRef<string | null>(null);
+  const userId = user?.id;
 
   function resendTo(userId: string) {
     resendTargetRef.current = userId;
@@ -34,6 +39,9 @@ export function HistoryPanel({ refreshKey }: { refreshKey: number }) {
 
   const load = useCallback(async () => {
     try {
+      // Land any saved-name update left pending before the restart, so the
+      // first load already shows the name the file was saved as.
+      await flushPendingSavedNames(userId);
       const { transfers } = await api.listTransfers();
       setTransfers(transfers);
     } catch {
@@ -41,7 +49,7 @@ export function HistoryPanel({ refreshKey }: { refreshKey: number }) {
     } finally {
       setLoaded(true);
     }
-  }, []);
+  }, [userId]);
 
   useEffect(() => {
     void load();
@@ -69,48 +77,54 @@ export function HistoryPanel({ refreshKey }: { refreshKey: number }) {
           <p className="empty-hint">No transfers yet.</p>
         ) : (
           <ul className="file-list">
-            {transfers.map((t) => (
-              <li key={t.id} className="file-row hoverable">
-                {t.counterpart ? (
-                  <Avatar id={t.counterpart.id} name={t.counterpart.displayName} />
-                ) : (
-                  <FileIcon size={18} className="file-icon" />
-                )}
-                <span className="file-meta">
-                  <span className="file-name">
-                    {t.direction === "sent" ? "↑ " : "↓ "}
-                    {t.fileName}
-                  </span>
-                  <span className="file-sub">
-                    {formatBytes(Number(t.fileSize))}
-                    {t.counterpart
-                      ? ` · ${t.direction === "sent" ? "to" : "from"} ${t.counterpart.displayName}`
-                      : ""}
-                    {` · ${relativeTime(t.createdAt)}`}
-                    {t.status === "failed" && t.failureReason && (
-                      <span className="failed-tag">{` — ${t.failureReason}`}</span>
-                    )}
-                  </span>
-                </span>
-                {t.status === "completed" && <span className="hist-status ok">Completed</span>}
-                {t.status === "failed" && <span className="hist-status failed">Failed</span>}
-                <span className="row-actions">
-                  {t.counterpart && (
-                    <button
-                      className="file-action"
-                      disabled={!online}
-                      onClick={() => resendTo(t.counterpart!.id)}
-                      title={online ? `Send a file to ${t.counterpart.displayName}` : "Go online to resend"}
-                    >
-                      <SendIcon size={15} />
-                    </button>
+            {transfers.map((t) => {
+              const savedName = t.savedName ?? undefined;
+              const shownName = savedDisplayName(t.fileName, savedName);
+              const renamed = savedNameDiffers(t.fileName, savedName);
+              return (
+                <li key={t.id} className="file-row hoverable">
+                  {t.counterpart ? (
+                    <Avatar id={t.counterpart.id} name={t.counterpart.displayName} />
+                  ) : (
+                    <FileIcon size={18} className="file-icon" />
                   )}
-                  <button className="file-action" onClick={() => void remove(t.id)} title="Delete">
-                    <XIcon size={16} />
-                  </button>
-                </span>
-              </li>
-            ))}
+                  <span className="file-meta">
+                    <span className="file-name">
+                      {t.direction === "sent" ? "↑ " : "↓ "}
+                      {shownName}
+                    </span>
+                    <span className="file-sub">
+                      {formatBytes(Number(t.fileSize))}
+                      {renamed ? ` · sent as ${t.fileName}` : ""}
+                      {t.counterpart
+                        ? ` · ${t.direction === "sent" ? "to" : "from"} ${t.counterpart.displayName}`
+                        : ""}
+                      {` · ${relativeTime(t.createdAt)}`}
+                      {t.status === "failed" && t.failureReason && (
+                        <span className="failed-tag">{` — ${t.failureReason}`}</span>
+                      )}
+                    </span>
+                  </span>
+                  {t.status === "completed" && <span className="hist-status ok">Completed</span>}
+                  {t.status === "failed" && <span className="hist-status failed">Failed</span>}
+                  <span className="row-actions">
+                    {t.counterpart && (
+                      <button
+                        className="file-action"
+                        disabled={!online}
+                        onClick={() => resendTo(t.counterpart!.id)}
+                        title={online ? `Send a file to ${t.counterpart.displayName}` : "Go online to resend"}
+                      >
+                        <SendIcon size={15} />
+                      </button>
+                    )}
+                    <button className="file-action" onClick={() => void remove(t.id)} title="Delete">
+                      <XIcon size={16} />
+                    </button>
+                  </span>
+                </li>
+              );
+            })}
           </ul>
         )}
       </div>

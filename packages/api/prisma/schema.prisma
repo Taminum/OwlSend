@@ -127,6 +127,16 @@ model Transfer {
   status          TransferStatus
   // Human-readable reason, set when status is `failed`.
   failureReason   String?        @map("failure_reason")
+  // Client-generated P2P transfer id shared by both peers over the data
+  // channel, so the recipient can attach the saved name to this row.
+  clientTransferId String?       @map("client_transfer_id")
+  // Self-send to the owner's own paired device (no separate recipient account).
+  // Lets the owner attach/see the saved name on their own account row without
+  // ever exposing a contact recipient's saved name to the sender.
+  selfSend        Boolean        @default(false) @map("self_send")
+  // Name the recipient actually saved the file/folder as (after a conflict
+  // rename). Only returned to the recipient, never to the sender.
+  savedName       String?        @map("saved_name")
   createdAt       DateTime       @default(now()) @map("created_at")
 
   sender    User  @relation("TransferSender", fields: [senderUserId], references: [id], onDelete: Cascade)
@@ -134,5 +144,6 @@ model Transfer {
 
   @@index([senderUserId, createdAt])
   @@index([recipientUserId, createdAt])
+  @@index([clientTransferId])
   @@map("transfers")
 }

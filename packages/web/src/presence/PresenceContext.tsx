@@ -498,6 +498,7 @@ export function PresenceProvider({ children, onTransferComplete }: Props) {
           size,
           direction: "send",
           counterpartUserId: peerId,
+          selfSend: activePeerKindRef.current === "device",
           status: "completed",
         });
         notifyTransferComplete(name, formatBytes(size), "send");
@@ -591,8 +592,10 @@ export function PresenceProvider({ children, onTransferComplete }: Props) {
       }
       completeRef.current?.({
         id: file.id,
+        transferId: file.transferId,
         name: file.savedName || file.name,
         savedName: file.savedName,
+        senderName: file.senderName ?? file.name,
         size: file.size,
         direction: "receive",
         counterpartUserId: counterpartUserId(),
@@ -666,6 +669,7 @@ export function PresenceProvider({ children, onTransferComplete }: Props) {
           size: receipt.totalBytes,
           direction: "send",
           counterpartUserId: peerId,
+          selfSend: activePeerKindRef.current === "device",
           status: "completed",
         });
         notifyTransferComplete(
@@ -720,8 +724,10 @@ export function PresenceProvider({ children, onTransferComplete }: Props) {
       });
       completeRef.current?.({
         id: folder.folderId,
+        transferId: folder.transferId,
         name: folderHistoryName(folder.savedName || folder.folderName, folder.totalFiles ?? folder.files.length),
         savedName: folder.savedName,
+        senderName: folder.senderName ?? folder.folderName,
         size: folder.totalBytes ?? folder.files.reduce((n, f) => n + f.blob.size, 0),
         direction: "receive",
         counterpartUserId: counterpartUserId(),
