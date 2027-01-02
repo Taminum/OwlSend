@@ -266,7 +266,7 @@ jobs:
           curl -sS -X POST http://127.0.0.1:18081/auth/signup -H 'content-type: application/json' \
             -d '{"displayName":"Bob","email":"bob2@example.com","password":"bobpass1234"}' >/dev/null
 
-          for script in e2ee-transfer folder-transfer reconnect-resume pairing-ui self-send contact-transfer burn-after-read multi-send; do
+          for script in e2ee-transfer folder-transfer reconnect-resume pairing-ui self-send contact-transfer burn-after-read multi-send saved-name-history; do
             echo "===== ${script}.mjs ====="
             node "packages/web/e2e/${script}.mjs"
           done

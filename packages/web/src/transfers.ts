@@ -57,11 +57,20 @@ export interface FolderTransfer {
 // so a signed-in shell can record it to history.
 export interface CompletedTransfer {
   id: string;
+  // P2P transfer id shared by both peers (v2), set on received transfers. Its
+  // presence marks `id` (the shared manifest entry / folder id) as the row id
+  // the recipient can use to attach its saved name to the sender's history row.
+  transferId?: string;
   name: string;
   savedName?: string;
+  // Original sender-side name for received transfers; tells whether the saved
+  // name actually differs after conflict resolution.
+  senderName?: string;
   size: number;
   direction: "send" | "receive";
   counterpartUserId: string | null;
+  // True when the sender is the owner's own paired device (no contact row).
+  selfSend?: boolean;
   status: "completed" | "failed";
   reason?: string; // human-readable, set when status is "failed"
 }
